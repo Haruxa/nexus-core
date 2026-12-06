@@ -1,0 +1,52 @@
+name: Release Nexus Core
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 binaries (nexusd + nexus CLI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify formatting, clippy, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin nexusd --bin nexus
+
+      - name: Prepare release assets and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Copy-Item target/release/nexusd.exe release-assets/nexusd-windows-x64.exe
+          Copy-Item target/release/nexus.exe release-assets/nexus-windows-x64.exe
+          $h1 = (Get-FileHash release-assets/nexusd-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash release-assets/nexus-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$h1  nexusd-windows-x64.exe"
+            "$h2  nexus-windows-x64.exe"
+          ) | Set-Content -Path release-assets/SHA256SUMS.txt -Encoding ASCII
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/nexusd-windows-x64.exe
+            release-assets/nexus-windows-x64.exe
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
