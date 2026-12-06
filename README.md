@@ -1,103 +1,103 @@
 <div align="center">
 
-# nexus-core
+# Nexus. Core (`nexus-core`)
 
-**Независимое Rust-ядро (Control Plane, демон `nexusd`, CLI `nexus` и локальный `/v1` HTTP/WebSocket API) для управления сетевыми стратегиями, правилами маршрутизации и встроенным TG WS Proxy.**
+**Standalone Rust control plane (`nexusd` daemon, `nexus` CLI, and local `/v1` HTTP/WebSocket API) for network bypass strategy orchestration, Clash/Mihomo rule conversion, and built-in Telegram WebSocket proxy.**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](Cargo.toml)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#сборка-и-запуск)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#build--run)
 [![Desktop Client](https://img.shields.io/badge/Client-Haruxa%2Fnexus--desktop-ff9bc2.svg)](https://github.com/Haruxa/nexus-desktop)
 
 </div>
 
 ---
 
-## Обзор архитектуры
+## Architecture Overview
 
-`nexus-core` построен по модульной модели **Control Plane + проверенные Data Plane бэкенды** (по аналогии со связкой `mihomo` + `clash-party`).
-Графический интерфейс вынесен в отдельный репозиторий **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)**, который запускает `nexusd.exe` как sidecar-процесс и общается с ним строго по локальному API `/v1` (`127.0.0.1`).
+**Nexus.** follows a decoupled **Control Plane + verified Data Plane** architecture (similar to `mihomo` + `clash-party`).
+The graphical client lives in its own repository — **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)** — which spawns `nexusd.exe` as a managed sidecar process and communicates exclusively over the loopback `/v1` API (`127.0.0.1`).
 
 <div align="center">
-  <img src="docs/images/client-preview.png" alt="Nexus Desktop client powered by nexus-core" width="320" />
+  <img src="docs/images/client-preview.png" alt="Nexus. Desktop client powered by nexus-core" width="320" />
   <br />
-  <sub>Десктопный клиент <a href="https://github.com/Haruxa/nexus-desktop">Haruxa/nexus-desktop</a>, работающий поверх демона <code>nexusd</code></sub>
+  <sub>The <a href="https://github.com/Haruxa/nexus-desktop">Nexus. Desktop</a> client powered by the <code>nexusd</code> daemon</sub>
 </div>
 
 ---
 
-## Ключевые возможности
+## Key Capabilities
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>⚡ Flowseal 2.0.0 / Zapret2 адаптер</h3>
-      Статический read-only парсер <code>general*.bat</code> без выполнения BAT/CMD, автозагрузка закреплённого официального релиза с SHA256-проверкой, изоляция через Windows Job Object (<code>KILL_ON_JOB_CLOSE</code>), генератор стратегий (<code>smart-pack</code> + конструктор) и Strategy Studio (diff + статическая проверка Lua).
+      <h3>⚡ Flowseal 2.0.0 / Zapret2 Adapter</h3>
+      Static read-only <code>general*.bat</code> parser (zero BAT/CMD execution), pinned official release sync with strict SHA256 verification, Windows Job Object process isolation (<code>KILL_ON_JOB_CLOSE</code>), Smart Strategy Generator (<code>smart-pack</code> + custom builder), and Strategy Studio (diff + static Lua check).
     </td>
     <td width="50%" valign="top">
-      <h3>✈️ Встроенный TG WS Proxy (<code>nexus-tgws</code>)</h3>
-      Нативный локальный MTProto obfuscated2 прокси на <code>127.0.0.1:1443</code> на чистом безопасном Rust (<code>unsafe_code = "forbid"</code>): AES-256-CTR ре-шифрование, <code>MsgSplitter</code> и RFC 6455 TLS WebSocket мост к <code>wss://kws*.web.telegram.org/apiws</code> с TCP fallback, без Python и без прав администратора.
+      <h3>✈️ Built-in TG WS Proxy (<code>nexus-tgws</code>)</h3>
+      Native local MTProto obfuscated2 proxy on <code>127.0.0.1:1443</code> written in 100% safe Rust (<code>unsafe_code = "forbid"</code>): AES-256-CTR re-encryption, <code>MsgSplitter</code>, and an RFC 6455 TLS WebSocket bridge to <code>wss://kws*.web.telegram.org/apiws</code> with optional TCP fallback — no Python, no external servers, no admin rights required.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>📄 Конвертер Clash Party / Mihomo <code>.yaml</code></h3>
-      Офлайн-конвертер override-конфигов (<code>rules:</code>, <code>payload:</code>, <code>dns:</code>, <code>rule-providers:</code>) в валидированные правила с сохранением порядка <code>first-match</code>, дедупликацией, раскрытием <code>GEOIP,lan</code> / <code>GEOSITE</code> и честным отчётом о несовместимых <code>PROCESS-NAME</code> и <code>.mrs</code>.
+      <h3>📄 Clash Party / Mihomo <code>.yaml</code> Converter</h3>
+      Offline static converter for override files (<code>rules:</code>, <code>payload:</code>, <code>dns:</code>, <code>rule-providers:</code>) into validated Nexus. rules preserving <code>first-match</code> order, deduplication, <code>GEOIP,lan</code> / <code>GEOSITE</code> expansion, and an honest report of unsupported <code>PROCESS-NAME</code> or binary <code>.mrs</code> providers.
     </td>
     <td width="50%" valign="top">
-      <h3>🛡️ Контроль версий и локальный API v1</h3>
-      SQLite WAL-хранилище ревизий конфигурации, снимки Time Machine с откатом и SHA256-проверкой, локальный <code>/v1</code> HTTP/WS API только на <code>127.0.0.1</code> с constant-time Bearer-токеном и анти-CSRF проверкой <code>Origin</code>, плюс CLI <code>nexus</code>.
+      <h3>🛡️ Versioned Config & Local API v1</h3>
+      SQLite WAL configuration storage with revision history, Time Machine snapshots with SHA256 integrity checks and 1-click rollback, loopback-only <code>/v1</code> HTTP/WS API with constant-time Bearer token auth and anti-CSRF <code>Origin</code> checks, plus the <code>nexus</code> CLI.
     </td>
   </tr>
 </table>
 
 ---
 
-## Что использовано (стек и сторонние компоненты)
+## Stack & Upstream Components
 
-Вся собственная кодовая база `nexus-core` (18 Rust-крейтов в `crates/` и `apps/radar-server`) написана на **Rust (Edition 2024)** с политикой `unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"` и проверкой лицензий в [`deny.toml`](deny.toml).
+The entire `nexus-core` workspace (18 Rust crates across `crates/` and `apps/radar-server`) is built on **Rust (Edition 2024)** with `unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and license verification via [`deny.toml`](deny.toml).
 
-| Компонент / Источник | Роль в проекте | Версия / Commit | Лицензия |
+| Component / Upstream | Role in Nexus. | Pinned Version / Commit | License |
 |---|---|---|---|
-| **Rust / Tokio / Axum / SQLite (`rusqlite`) / RustCrypto (`aes`, `ctr`, `sha2`)** | Основной стек control plane, HTTP/WS API, хранилища и встроенного TG WS Proxy | См. [`Cargo.lock`](Cargo.lock) | `MIT / Apache-2.0` |
-| **[Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)** | База совместимости стратегий `general*.bat` (загружается пользователем по SHA256) | `2.0.0` (`7c8937de`) | `MIT` |
-| **[bol-van/zapret2](https://github.com/bol-van/zapret2)** | Официальный пакетный движок `winws2.exe` (не модифицируется и не перепаковывается) | `v1.0.7` (`038c97e5`) | `MIT` |
-| **[basil00/WinDivert](https://github.com/basil00/WinDivert)** | Драйвер перехвата пакетов Windows (`WinDivert64.sys`, Authenticode `Valid`) | `v2.2.2` (`1789526e`) | `LGPL-3.0-or-later / GPL-2.0` |
-| **[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)** | Протокольный референс MTProto obfuscated2 + `wss://kws*.web.telegram.org/apiws` для чистой Rust-реализации `nexus-tgws` | `main` (`3fc8b9ee`) | `MIT` |
-| **[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)** | Опциональный прокси-адаптер и формат правил Clash/Mihomo | `v1.19.34` (`0455d0d2`) | `GPL-3.0-only` |
+| **Rust / Tokio / Axum / SQLite (`rusqlite`) / RustCrypto (`aes`, `ctr`, `sha2`)** | Control plane, HTTP/WS API, persistent storage, and native TG WS Proxy | See [`Cargo.lock`](Cargo.lock) | `MIT / Apache-2.0` |
+| **[Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)** | Baseline strategy profiles (`general*.bat`), downloaded & SHA256-verified client-side | `2.0.0` (`7c8937de`) | `MIT` |
+| **[bol-van/zapret2](https://github.com/bol-van/zapret2)** | Official `winws2.exe` packet engine (unmodified, never redistributed here) | `v1.0.7` (`038c97e5`) | `MIT` |
+| **[basil00/WinDivert](https://github.com/basil00/WinDivert)** | Windows packet capture driver (`WinDivert64.sys`, Authenticode `Valid`) | `v2.2.2` (`1789526e`) | `LGPL-3.0-or-later / GPL-2.0` |
+| **[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)** | Protocol reference for MTProto obfuscated2 + `wss://kws*.web.telegram.org/apiws` implemented in native Rust (`nexus-tgws`) | `main` (`3fc8b9ee`) | `MIT` |
+| **[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)** | Optional proxy backend adapter & Clash/Mihomo declarative rule schema | `v1.19.34` (`0455d0d2`) | `GPL-3.0-only` |
 
-Подробный реестр хэшей, коммитов и лицензий — в [`third_party/source-manifest.md`](third_party/source-manifest.md) и [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-
----
-
-## Правила проекта и принципы безопасности
-
-1. **Никаких сторонних бинарников в репозитории и релизах:** `winws2.exe`, `WinDivert64.sys`, `WinDivert.dll` и `cygwin1.dll` **не** хранятся в этом репозитории и не перераспространяются — клиент загружает официальный закреплённый архив на стороне пользователя со строгой проверкой SHA256.
-2. **Только loopback (`127.0.0.1`):** API `/v1` и встроенный TG WS Proxy никогда не слушают внешние сетевые интерфейсы. Все запросы к API защищены per-session Bearer-токеном (через `NEXUS_API_TOKEN`) и проверкой заголовка `Origin`.
-3. **Fail-closed и честность статусов:** неподдерживаемые возможности (например, per-app маршрутизация в Zapret2 или бинарные `.mrs` rule-providers) явно возвращают `Unsupported` или предупреждение, без подмены результата.
-4. **Без выполнения импортируемых скриптов:** `.bat`, `.lua` и Clash `.yaml` разбираются строго статически (read-only), без `cmd.exe` и без сетевых обращений при импорте.
-5. **Нулевая телеметрия по умолчанию:** сбор и отправка статистики (Radar) выключены по умолчанию.
+See [`third_party/source-manifest.md`](third_party/source-manifest.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the complete provenance, commit, and hash registry.
 
 ---
 
-## Сборка и запуск
+## Project Rules & Security Policy
+
+1. **Zero third-party binaries in repo or releases:** `winws2.exe`, `WinDivert64.sys`, `WinDivert.dll`, and `cygwin1.dll` are **never** stored in this repository or redistributed — the client downloads the pinned upstream release directly on the user's machine with fail-closed SHA256 verification.
+2. **Loopback-only (`127.0.0.1`):** Both the `/v1` API and built-in TG WS Proxy bind strictly to `127.0.0.1`. Every API request requires a per-session Bearer token (`NEXUS_API_TOKEN`) and passes `Origin` validation.
+3. **Fail-closed & honest reporting:** Unsupported capabilities (such as per-process routing on Zapret2 or binary `.mrs` rule-providers) explicitly return `Unsupported` or warnings instead of faking success.
+4. **No execution of imported scripts:** `.bat`, `.lua`, and Clash `.yaml` files are parsed statically (read-only) with zero `cmd.exe` invocations and zero network calls during import.
+5. **Zero telemetry by default:** Anonymous Radar statistics are completely disabled out of the box.
+
+---
+
+## Build & Run
 
 ```powershell
-# Проверки качества и тесты (18 крейтов)
+# Quality checks and unit/integration tests (18 crates)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Релизная сборка демона nexusd и CLI nexus
+# Release build for nexusd daemon and nexus CLI
 cargo build --release --bin nexusd --bin nexus
 ```
 
-Запуск демона вручную:
+Run the daemon manually:
 ```powershell
 .\target\release\nexusd.exe --port 17777 --persistent-db
 ```
 
-Запуск в режиме sidecar (как его вызывает **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)**):
+Run in managed sidecar mode (invoked by **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)**):
 ```powershell
 $env:NEXUS_API_TOKEN = "<64-hex-session-token>"
 .\target\release\nexusd.exe --port 0 --persistent-db --ready-json --exit-on-stdin-eof
@@ -105,7 +105,7 @@ $env:NEXUS_API_TOKEN = "<64-hex-session-token>"
 
 ---
 
-## Лицензия
+## License
 
-Проект распространяется под лицензией **GNU General Public License v3.0 (`GPL-3.0-only`)**. Полный текст см. в файле [`LICENSE`](LICENSE).
-Права на сторонние компоненты сохраняются за их авторами — см. [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+**Nexus. Core** is licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the full text.
+Third-party copyrights and licenses remain with their respective authors — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
