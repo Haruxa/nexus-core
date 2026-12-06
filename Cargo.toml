@@ -26,7 +26,7 @@ version = "0.1.0-alpha.1"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.85"
-repository = "https://github.com/nexus-core/nexus-core"
+repository = "https://github.com/Haruxa/nexus-core"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
