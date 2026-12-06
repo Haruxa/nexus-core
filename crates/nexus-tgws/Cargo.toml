@@ -1,0 +1,23 @@
+[package]
+name = "nexus-tgws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native loopback Telegram MTProto-over-WebSocket bridge proxy for Nexus Core"
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+ctr.workspace = true
+native-tls.workspace = true
+nexus-types = { path = "../nexus-types" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-native-tls.workspace = true

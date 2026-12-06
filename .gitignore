@@ -1,0 +1,16 @@
+/target/
+/node_modules/
+**/node_modules/
+**/dist/
+**/.svelte-kit/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.pcap
+*.pcapng
+*.log
+*.key
+/third_party/downloads/
+/third_party/staging/

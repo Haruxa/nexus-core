@@ -1,0 +1,17 @@
+[package]
+name = "nexus-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexus-config = { path = "../nexus-config" }
+nexus-policy = { path = "../nexus-policy" }
+nexus-types = { path = "../nexus-types" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

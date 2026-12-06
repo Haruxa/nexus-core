@@ -1,0 +1,56 @@
+name: Nexus Core CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-windows:
+    name: Rust fmt, clippy, test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit & contract tests
+        run: cargo test --workspace --locked
+      - name: Build release binaries
+        run: cargo build --release --locked --bin nexusd --bin nexus
+
+  rust-linux:
+    name: Rust check & test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests (non-privileged)
+        run: cargo test --workspace --locked
+
+  hygiene:
+    name: Repository Hygiene (no binaries or secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject unapproved binaries
+        run: |
+          FOUND=$(find . -maxdepth 4 \( -name '*.exe' -o -name '*.dll' -o -name '*.sys' \) -not -path './target/*')
+          if [ -n "$FOUND" ]; then
+            echo "Unapproved binaries found:"
+            echo "$FOUND"
+            exit 1
+          fi

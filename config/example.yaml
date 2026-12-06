@@ -1,0 +1,31 @@
+# DESIGN ONLY: proposed Nexus schema, not accepted by Zapret2 or Mihomo.
+# No network modifications or backend binaries are included.
+schema_version: 1
+mode: classic
+startup:
+  auto_start: false
+backends:
+  zapret2:
+    enabled: false
+    verified_manifest: null
+  mihomo:
+    enabled: false
+    verified_manifest: null
+rules:
+  default: direct
+  entries: []
+adaptive:
+  enabled: false
+  manual_override: true
+memory:
+  local_only: true
+dns:
+  mode: system
+  modify_os_settings: false
+radar:
+  enabled: false
+plugins:
+  allow_untrusted: false
+logging:
+  payloads: false
+  redact_secrets: true

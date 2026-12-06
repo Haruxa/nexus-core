@@ -1,0 +1,18 @@
+[package]
+name = "nexus-mihomo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+nexus-backend = { path = "../nexus-backend" }
+nexus-config = { path = "../nexus-config" }
+nexus-platform = { path = "../nexus-platform" }
+nexus-types = { path = "../nexus-types" }
+serde.workspace = true
+tokio.workspace = true

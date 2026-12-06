@@ -1,0 +1,43 @@
+[package]
+name = "nexus-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nexusd"
+path = "src/bin/nexusd.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+nexus-backend = { path = "../nexus-backend" }
+nexus-config = { path = "../nexus-config" }
+nexus-core = { path = "../nexus-core" }
+nexus-health = { path = "../nexus-health" }
+nexus-lab = { path = "../nexus-lab" }
+nexus-platform = { path = "../nexus-platform" }
+nexus-plugin = { path = "../nexus-plugin" }
+nexus-policy = { path = "../nexus-policy" }
+nexus-radar-server = { path = "../../apps/radar-server" }
+nexus-storage = { path = "../nexus-storage" }
+nexus-tgws = { path = "../nexus-tgws" }
+nexus-types = { path = "../nexus-types" }
+nexus-zapret = { path = "../nexus-zapret" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+tokio-tungstenite = "0.26"
+futures-util = "0.3"

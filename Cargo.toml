@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nexus-types",
+    "crates/nexus-config",
+    "crates/nexus-backend",
+    "crates/nexus-core",
+    "crates/nexus-platform",
+    "crates/nexus-zapret",
+    "crates/nexus-mihomo",
+    "crates/nexus-tgws",
+    "crates/nexus-storage",
+    "crates/nexus-health",
+    "crates/nexus-adaptive",
+    "crates/nexus-policy",
+    "crates/nexus-dns",
+    "crates/nexus-plugin",
+    "crates/nexus-lab",
+    "crates/nexus-api",
+    "crates/nexus-cli",
+    "apps/radar-server",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.85"
+repository = "https://github.com/nexus-core/nexus-core"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+async-trait = "0.1"
+aes = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+ctr = "0.9"
+native-tls = "0.2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-native-tls = "0.3"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
