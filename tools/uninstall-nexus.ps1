@@ -27,9 +27,9 @@ if ($forbidden -contains $resolvedTarget) {
     throw "Safety refusal: refusing to remove protected path '$resolvedTarget'"
 }
 
-$running = Get-Process -Name "NexusCore", "nexusd" -ErrorAction SilentlyContinue
+$running = Get-Process -Name "Nexus", "NexusCore", "nexusd" -ErrorAction SilentlyContinue
 if ($running -and -not $DryRun) {
-    throw "NexusCore or nexusd is still running (PID(s): $($running.Id -join ', ')). Close the application before uninstalling."
+    throw "Nexus or NexusCore is still running (PID(s): $($running.Id -join ', ')). Close the application before uninstalling."
 }
 
 if (-not (Test-Path $resolvedTarget)) {

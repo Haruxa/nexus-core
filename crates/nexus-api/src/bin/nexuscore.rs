@@ -1,9 +1,10 @@
-//! Unprivileged Nexus Core control-plane daemon (`nexusd`).
+#![allow(non_snake_case)]
+//! Unprivileged NexusCore control-plane daemon (`NexusCore.exe`).
 //!
-//! Wires together `NexusStorage`, `BackendRegistry`, `EventBus`, `Supervisor`, `TgWsService`,
-//! and the loopback-only HTTP/WebSocket `/v1` API server. Never binds outside `127.0.0.1`.
+//! Wires together `NexusStorage`, `BackendRegistry`, `EventBus`, `Supervisor`, `NexusEngine`,
+//! `TgWsService`, and the loopback-only HTTP/WebSocket `/v1` API server. Never binds outside `127.0.0.1`.
 //!
-//! Supports standalone headless operation as well as sidecar launch from `nexus-desktop`
+//! Supports standalone headless operation as well as sidecar launch from `Nexus.` (`Nexus.exe`)
 //! via `--port 0 --persistent-db --ready-json --exit-on-stdin-eof`.
 
 use std::io::{Read, Write};
@@ -22,9 +23,9 @@ use serde_json::json;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "nexusd",
+    name = "NexusCore",
     version,
-    about = "Nexus Core control-plane daemon (loopback /v1 API + Zapret2/Flowseal + TG WS Proxy)"
+    about = "NexusCore control-plane daemon (loopback /v1 API + NexusEngine + Zapret2 + TG WS Proxy)"
 )]
 struct Args {
     /// Loopback TCP port on 127.0.0.1 (0 = ephemeral port).
@@ -65,7 +66,7 @@ fn open_default_persistent_storage() -> Result<NexusStorage, nexus_types::NexusE
 async fn main() -> ExitCode {
     let args = Args::parse();
     if let Err(err) = run(args).await {
-        eprintln!("nexusd fatal error: {err}");
+        eprintln!("NexusCore fatal error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -154,7 +155,7 @@ async fn run(args: Args) -> Result<(), nexus_types::NexusError> {
         println!("{line}");
         let _ = std::io::stdout().flush();
     } else {
-        println!("nexusd listening on {api_base} (loopback only)");
+        println!("NexusCore listening on {api_base} (loopback only)");
         if !token_from_env {
             println!(
                 "session token (pass via Authorization: Bearer or NEXUS_API_TOKEN): {}",

@@ -126,20 +126,16 @@ pub fn run_doctor_with_privileges(
         }
     }
 
-    // 3. Conflict detection: warn if multiple packet-intercepting backends are simultaneously available
-    // without validated Hybrid ownership (F04-02 gate).
+    // 3. Report multi-engine availability clearly (only one engine runs at a time).
     let available_count = statuses.iter().filter(|s| s.available).count();
     if available_count > 1 {
         items.push(DiagnosticItem {
-            id: "backend.conflict.multi_interceptor".to_string(),
+            id: "backend.multi_available".to_string(),
             category: DiagnosticCategory::BackendConflict,
-            severity: DiagnosticSeverity::Warning,
-            summary: "Multiple backends available; Hybrid ownership not yet validated".to_string(),
-            evidence: format!("{available_count} backends report available=true"),
-            remediation_hint: Some(
-                "Activate only one backend at a time until F04-02 Hybrid conflict gate passes"
-                    .to_string(),
-            ),
+            severity: DiagnosticSeverity::Ok,
+            summary: "Multiple engines installed (only one runs at a time)".to_string(),
+            evidence: format!("{available_count} engines ready to choose from in Engines"),
+            remediation_hint: None,
         });
     }
 

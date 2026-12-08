@@ -1,0 +1,20 @@
+[package]
+name = "nexus-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "100% safe Rust native DPI-bypass packet engine for NexusCore"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+nexus-backend = { path = "../nexus-backend" }
+nexus-config = { path = "../nexus-config" }
+nexus-policy = { path = "../nexus-policy" }
+nexus-types = { path = "../nexus-types" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

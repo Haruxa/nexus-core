@@ -83,7 +83,74 @@ impl std::fmt::Debug for CryptoBridge {
     }
 }
 
+/// Upload-direction AES-256-CTR cipher pair (local client -> Telegram relay).
+pub struct UploadCrypto {
+    clt_dec: Aes256Ctr,
+    tg_enc: Aes256Ctr,
+}
+
+impl std::fmt::Debug for UploadCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadCrypto")
+            .field("ciphers", &"<redacted>")
+            .finish()
+    }
+}
+
+impl UploadCrypto {
+    /// Decrypts data received from the local Telegram client in place.
+    pub fn decrypt_from_client(&mut self, buf: &mut [u8]) {
+        self.clt_dec.apply_keystream(buf);
+    }
+
+    /// Encrypts plaintext data to send to the Telegram relay in place.
+    pub fn encrypt_to_telegram(&mut self, buf: &mut [u8]) {
+        self.tg_enc.apply_keystream(buf);
+    }
+}
+
+/// Download-direction AES-256-CTR cipher pair (Telegram relay -> local client).
+pub struct DownloadCrypto {
+    tg_dec: Aes256Ctr,
+    clt_enc: Aes256Ctr,
+}
+
+impl std::fmt::Debug for DownloadCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadCrypto")
+            .field("ciphers", &"<redacted>")
+            .finish()
+    }
+}
+
+impl DownloadCrypto {
+    /// Decrypts data received from the Telegram relay in place.
+    pub fn decrypt_from_telegram(&mut self, buf: &mut [u8]) {
+        self.tg_dec.apply_keystream(buf);
+    }
+
+    /// Encrypts plaintext data to send back to the local Telegram client in place.
+    pub fn encrypt_to_client(&mut self, buf: &mut [u8]) {
+        self.clt_enc.apply_keystream(buf);
+    }
+}
+
 impl CryptoBridge {
+    /// Splits the bidirectional cipher context into independent lock-free upload and download halves.
+    #[must_use]
+    pub fn into_split(self) -> (UploadCrypto, DownloadCrypto) {
+        (
+            UploadCrypto {
+                clt_dec: self.clt_dec,
+                tg_enc: self.tg_enc,
+            },
+            DownloadCrypto {
+                tg_dec: self.tg_dec,
+                clt_enc: self.clt_enc,
+            },
+        )
+    }
+
     /// Decrypts data received from the local Telegram client in place.
     pub fn decrypt_from_client(&mut self, buf: &mut [u8]) {
         self.clt_dec.apply_keystream(buf);

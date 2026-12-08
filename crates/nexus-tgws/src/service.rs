@@ -13,14 +13,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 
+use crate::cfproxy::{CfProxyState, validate_custom_domains};
 use crate::mtproto::{HANDSHAKE_LEN, MsgSplitter, accept_client_handshake};
-use crate::ws::RawWsClient;
+use crate::ws::{RawWsClient, WsStream};
 
 pub const DEFAULT_TGWS_PORT: u16 = 1443;
 const MAX_CONCURRENT_CLIENTS: usize = 128;
-const CLIENT_READ_BUF: usize = 32 * 1024;
+const CLIENT_READ_BUF: usize = 64 * 1024;
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECT_WS_FAST_TIMEOUT: Duration = Duration::from_secs(2);
+const DIRECT_WS_FULL_TIMEOUT: Duration = Duration::from_secs(4);
+const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn default_cf_proxy_enabled() -> bool {
+    true
+}
+
+/// Optional settings overrides passed when starting or updating `TgWsService`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TgWsStartOptions {
+    pub port: Option<u16>,
+    pub tcp_fallback: Option<bool>,
+    pub cf_proxy_enabled: Option<bool>,
+    pub cf_proxy_domains: Option<Vec<String>>,
+}
 
 /// Persistent configuration for the built-in Telegram WS proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,31 +44,41 @@ pub struct TgWsConfig {
     pub port: u16,
     pub secret_hex: String,
     pub tcp_fallback: bool,
+    #[serde(default = "default_cf_proxy_enabled")]
+    pub cf_proxy_enabled: bool,
+    #[serde(default)]
+    pub cf_proxy_domains: Vec<String>,
     pub dc_redirects: BTreeMap<u16, String>,
 }
 
 impl Default for TgWsConfig {
     fn default() -> Self {
         let mut dc_redirects = BTreeMap::new();
+        dc_redirects.insert(1, "149.154.174.100".to_owned());
         dc_redirects.insert(2, "149.154.167.220".to_owned());
+        dc_redirects.insert(3, "149.154.174.100".to_owned());
         dc_redirects.insert(4, "149.154.167.220".to_owned());
+        dc_redirects.insert(5, "149.154.170.100".to_owned());
         Self {
             port: DEFAULT_TGWS_PORT,
             secret_hex: generate_secret_hex(),
             tcp_fallback: true,
+            cf_proxy_enabled: true,
+            cf_proxy_domains: Vec::new(),
             dc_redirects,
         }
     }
 }
 
 impl TgWsConfig {
-    /// Validates loopback port and 32-hex-char MTProto secret.
+    /// Validates loopback port, custom CF-proxy domains, and 32-hex-char MTProto secret.
     pub fn validate(&self) -> Result<[u8; 16], NexusError> {
         if self.port != 0 && self.port < 1024 {
             return Err(NexusError::validation(
                 "порт TG WS Proxy должен быть в диапазоне 1024..65535",
             ));
         }
+        validate_custom_domains(&self.cf_proxy_domains).map_err(NexusError::validation)?;
         decode_secret_hex(&self.secret_hex).ok_or_else(|| {
             NexusError::validation("секрет TG WS Proxy должен состоять ровно из 32 hex-символов")
         })
@@ -90,10 +116,13 @@ pub struct TgWsStatus {
     pub tg_link: String,
     pub tme_link: String,
     pub tcp_fallback: bool,
+    pub cf_proxy_enabled: bool,
+    pub cf_proxy_domains: Vec<String>,
     pub dc_redirects: BTreeMap<u16, String>,
     pub connections_total: u64,
     pub connections_active: u64,
     pub connections_ws: u64,
+    pub connections_cf: u64,
     pub connections_tcp_fallback: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
@@ -108,6 +137,7 @@ struct TgWsCounters {
     connections_total: AtomicU64,
     connections_active: AtomicU64,
     connections_ws: AtomicU64,
+    connections_cf: AtomicU64,
     connections_tcp_fallback: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
@@ -124,6 +154,7 @@ pub struct TgWsService {
     config: RwLock<TgWsConfig>,
     config_path: Option<PathBuf>,
     counters: Arc<TgWsCounters>,
+    cf_state: Arc<CfProxyState>,
     last_error: Arc<RwLock<Option<String>>>,
     running: Mutex<Option<RunningHandle>>,
 }
@@ -151,6 +182,7 @@ impl TgWsService {
             config: RwLock::new(loaded),
             config_path,
             counters: Arc::new(TgWsCounters::default()),
+            cf_state: Arc::new(CfProxyState::default()),
             last_error: Arc::new(RwLock::new(None)),
             running: Mutex::new(None),
         }
@@ -182,10 +214,13 @@ impl TgWsService {
             tg_link: cfg.tg_link(active_port),
             tme_link: cfg.tme_link(active_port),
             tcp_fallback: cfg.tcp_fallback,
+            cf_proxy_enabled: cfg.cf_proxy_enabled,
+            cf_proxy_domains: cfg.cf_proxy_domains,
             dc_redirects: cfg.dc_redirects,
             connections_total: self.counters.connections_total.load(Ordering::Relaxed),
             connections_active: self.counters.connections_active.load(Ordering::Relaxed),
             connections_ws: self.counters.connections_ws.load(Ordering::Relaxed),
+            connections_cf: self.counters.connections_cf.load(Ordering::Relaxed),
             connections_tcp_fallback: self
                 .counters
                 .connections_tcp_fallback
@@ -199,26 +234,36 @@ impl TgWsService {
     /// Starts (or restarts with updated settings) the loopback TG WS proxy listener.
     pub async fn start(
         &self,
-        port_override: Option<u16>,
-        tcp_fallback_override: Option<bool>,
+        options: TgWsStartOptions,
         log_sink: Option<TgWsLogSink>,
     ) -> Result<TgWsStatus, NexusError> {
         // Stop any existing listener first so port/settings changes apply cleanly.
         self.stop(log_sink.clone()).await;
 
         let mut cfg = self.config.write().await;
-        if let Some(port) = port_override {
-            cfg.port = port;
+        let mut candidate = cfg.clone();
+        if let Some(port) = options.port {
+            candidate.port = port;
         }
-        if let Some(fb) = tcp_fallback_override {
-            cfg.tcp_fallback = fb;
+        if let Some(fb) = options.tcp_fallback {
+            candidate.tcp_fallback = fb;
         }
-        let secret = cfg.validate()?;
+        if let Some(cf_enabled) = options.cf_proxy_enabled {
+            candidate.cf_proxy_enabled = cf_enabled;
+        }
+        if let Some(cf_domains) = options.cf_proxy_domains {
+            candidate.cf_proxy_domains =
+                validate_custom_domains(&cf_domains).map_err(NexusError::validation)?;
+        }
+        let secret = candidate.validate()?;
+        *cfg = candidate;
         if let Some(ref path) = self.config_path {
             let _ = save_config_to_path(path, &cfg);
         }
         let snapshot_cfg = cfg.clone();
         drop(cfg);
+
+        self.cf_state.reset().await;
 
         let bind_addr = format!("127.0.0.1:{}", snapshot_cfg.port);
         let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
@@ -234,14 +279,26 @@ impl TgWsService {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let counters = Arc::clone(&self.counters);
+        let cf_state = Arc::clone(&self.cf_state);
         let last_error = Arc::clone(&self.last_error);
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
         let sink_for_loop = log_sink.clone();
 
         if let Some(ref sink) = log_sink {
+            let cf_mode = if snapshot_cfg.cf_proxy_enabled {
+                if snapshot_cfg.cf_proxy_domains.is_empty() {
+                    "CF-прокси: авто-пул"
+                } else {
+                    "CF-прокси: свой домен"
+                }
+            } else {
+                "CF-прокси: выкл"
+            };
             sink(
                 "INFO",
-                &format!("TG WS Proxy запущен на 127.0.0.1:{bound_port} (MTProto -> WSS)"),
+                &format!(
+                    "TG WS Proxy запущен на 127.0.0.1:{bound_port} (MTProto -> WSS, {cf_mode})"
+                ),
             );
         }
 
@@ -264,6 +321,7 @@ impl TgWsService {
                                 };
                                 let cfg_c = snapshot_cfg.clone();
                                 let counters_c = Arc::clone(&counters);
+                                let cf_state_c = Arc::clone(&cf_state);
                                 let last_err_c = Arc::clone(&last_error);
                                 let sink_c = sink_for_loop.clone();
                                 let mut client_shutdown = shutdown_rx.clone();
@@ -275,7 +333,9 @@ impl TgWsService {
                                         stream,
                                         secret,
                                         &cfg_c,
-                                        &counters_c,
+                                        Arc::clone(&counters_c),
+                                        &cf_state_c,
+                                        &last_err_c,
                                         sink_c.as_ref(),
                                         &mut client_shutdown,
                                     )
@@ -354,18 +414,21 @@ impl TgWsService {
         }
 
         if was_running {
-            self.start(None, None, log_sink).await
+            self.start(TgWsStartOptions::default(), log_sink).await
         } else {
             Ok(self.status().await)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     mut stream: TcpStream,
     secret: [u8; 16],
     cfg: &TgWsConfig,
-    counters: &TgWsCounters,
+    counters: Arc<TgWsCounters>,
+    cf_state: &CfProxyState,
+    last_error: &RwLock<Option<String>>,
     log_sink: Option<&TgWsLogSink>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -383,121 +446,205 @@ async fn handle_client(
 
     let dc_id = established.info.dc_id;
     let is_media = established.info.is_media;
-    let target_ip = resolve_dc_ip(dc_id, &cfg.dc_redirects);
+    let ws_ips = ws_ips_for_dc(dc_id, &cfg.dc_redirects);
     let domains = ws_domains_for_dc(dc_id, is_media);
 
-    // Try WebSocket bridge over TLS first.
-    let mut connected_ws: Option<(RawWsClient, String)> = None;
+    // 1. Try direct Telegram WebSocket over TLS unless direct IP recently timed out under CF-proxy mode.
+    let mut connected_ws: Option<(WsStream, String, bool)> = None;
     let mut last_ws_err: Option<String> = None;
 
-    if let Some(ref ip) = target_ip {
-        for domain in &domains {
-            match RawWsClient::connect_tls(ip, domain, "/apiws").await {
-                Ok(ws) => {
-                    connected_ws = Some((ws, domain.clone()));
-                    break;
-                }
-                Err(err) => {
-                    last_ws_err = Some(format!("{domain} ({ip}): {err}"));
+    let skip_direct = cfg.cf_proxy_enabled && cf_state.is_direct_in_cooldown(dc_id).await;
+    if !skip_direct && !ws_ips.is_empty() {
+        let direct_timeout = if cfg.cf_proxy_enabled {
+            DIRECT_WS_FAST_TIMEOUT
+        } else {
+            DIRECT_WS_FULL_TIMEOUT
+        };
+        let ip_limit = if cfg.cf_proxy_enabled {
+            1
+        } else {
+            ws_ips.len()
+        };
+        let mut saw_timeout = false;
+        'outer: for ip in ws_ips.iter().take(ip_limit) {
+            for domain in &domains {
+                match RawWsClient::connect_tls_timeout(ip, domain, "/apiws", direct_timeout).await {
+                    Ok(ws) => {
+                        connected_ws = Some((
+                            WsStream::Tls(Box::new(ws)),
+                            format!("wss://{domain}/apiws"),
+                            false,
+                        ));
+                        break 'outer;
+                    }
+                    Err(err) => {
+                        if err.is_timeout {
+                            saw_timeout = true;
+                        }
+                        last_ws_err = Some(format!("{domain} ({ip}): {err}"));
+                        if cfg.cf_proxy_enabled && err.is_timeout {
+                            break 'outer;
+                        }
+                    }
                 }
             }
         }
-    } else {
+        if connected_ws.is_none() && saw_timeout && cfg.cf_proxy_enabled {
+            cf_state.mark_direct_cooldown(dc_id).await;
+        }
+    } else if ws_ips.is_empty() {
         last_ws_err = Some(format!("неизвестный Telegram DC{dc_id}"));
     }
 
-    if let Some((mut ws, domain)) = connected_ws {
-        counters.connections_ws.fetch_add(1, Ordering::Relaxed);
+    // 2. Fallback to Cloudflare WebSocket Proxy (`kws{dc}.{cf_domain}/apiws`, WSS 443 -> WS 80).
+    if connected_ws.is_none() && cfg.cf_proxy_enabled {
+        match cf_state
+            .connect_cf(dc_id, &cfg.cf_proxy_domains, log_sink)
+            .await
+        {
+            Ok((ws, cf_host, use_tls)) => {
+                let scheme = if use_tls { "wss" } else { "ws" };
+                connected_ws = Some((ws, format!("{scheme}://{cf_host}/apiws"), true));
+            }
+            Err(cf_err) => {
+                last_ws_err = Some(format!("CF-прокси: {cf_err}"));
+            }
+        }
+    }
+
+    if let Some((ws, endpoint, via_cf)) = connected_ws {
+        if via_cf {
+            counters.connections_cf.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.connections_ws.fetch_add(1, Ordering::Relaxed);
+        }
+        *last_error.write().await = None;
         if let Some(sink) = log_sink {
+            let route_tag = if via_cf { "CF-прокси" } else { "direct" };
             sink(
                 "INFO",
                 &format!(
-                    "TG WS: DC{dc_id}{} -> wss://{domain}/apiws",
+                    "TG WS: DC{dc_id}{} -> {route_tag} ({endpoint})",
                     if is_media { "m" } else { "" }
                 ),
             );
         }
 
-        ws.send_binary(&established.relay_init)
+        let (mut ws_reader, ws_writer) = ws.into_split();
+        ws_writer
+            .send_binary(&established.relay_init)
             .await
             .map_err(|err| format!("Ошибка отправки relay init в WS: {err}"))?;
         counters
             .bytes_up
             .fetch_add(HANDSHAKE_LEN as u64, Ordering::Relaxed);
 
+        let (mut clt_read, mut clt_write) = stream.into_split();
+        let (mut up_crypto, mut down_crypto) = established.crypto.into_split();
         let mut splitter = MsgSplitter::new(established.info.transport);
-        let mut read_buf = vec![0u8; CLIENT_READ_BUF];
 
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
+        let ws_writer_up = ws_writer.clone();
+        let counters_up = Arc::clone(&counters);
+        let mut up_task = tokio::spawn(async move {
+            let mut read_buf = vec![0u8; CLIENT_READ_BUF];
+            loop {
+                match clt_read.read(&mut read_buf).await {
+                    Ok(0) => {
+                        if let Some(tail) = splitter.flush() {
+                            let _ = ws_writer_up.send_binary(&tail).await;
+                            counters_up
+                                .bytes_up
+                                .fetch_add(tail.len() as u64, Ordering::Relaxed);
+                        }
+                        return Ok::<(), String>(());
                     }
-                }
-                clt_res = stream.read(&mut read_buf) => {
-                    match clt_res {
-                        Ok(0) => {
-                            if let Some(tail) = splitter.flush() {
-                                let _ = ws.send_binary(&tail).await;
-                                counters.bytes_up.fetch_add(tail.len() as u64, Ordering::Relaxed);
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            let mut plain = read_buf[..n].to_vec();
-                            established.crypto.decrypt_from_client(&mut plain);
-                            let mut cipher = plain.clone();
-                            established.crypto.encrypt_to_telegram(&mut cipher);
+                    Ok(n) => {
+                        let mut plain = read_buf[..n].to_vec();
+                        up_crypto.decrypt_from_client(&mut plain);
+                        let mut cipher = plain.clone();
+                        up_crypto.encrypt_to_telegram(&mut cipher);
 
-                            let frames = splitter.split(&cipher, &plain);
-                            for frame in frames {
-                                ws.send_binary(&frame)
-                                    .await
-                                    .map_err(|err| format!("WS upload error: {err}"))?;
-                                counters.bytes_up.fetch_add(frame.len() as u64, Ordering::Relaxed);
-                            }
-                        }
-                        Err(err) => {
-                            return Err(format!("Ошибка чтения от Telegram-клиента: {err}"));
+                        let frames = splitter.split(&cipher, &plain);
+                        for frame in frames {
+                            ws_writer_up
+                                .send_binary(&frame)
+                                .await
+                                .map_err(|err| format!("WS upload error: {err}"))?;
+                            counters_up
+                                .bytes_up
+                                .fetch_add(frame.len() as u64, Ordering::Relaxed);
                         }
                     }
-                }
-                ws_res = ws.recv_binary() => {
-                    match ws_res {
-                        Ok(Some(mut data)) => {
-                            if !data.is_empty() {
-                                established.crypto.decrypt_from_telegram(&mut data);
-                                established.crypto.encrypt_to_client(&mut data);
-                                stream
-                                    .write_all(&data)
-                                    .await
-                                    .map_err(|err| format!("Ошибка записи клиенту Telegram: {err}"))?;
-                                counters.bytes_down.fetch_add(data.len() as u64, Ordering::Relaxed);
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            return Err(format!("WS download error: {err}"));
-                        }
+                    Err(err) => {
+                        return Err(format!("Ошибка чтения от Telegram-клиента: {err}"));
                     }
                 }
             }
-        }
+        });
 
-        ws.close().await;
-        return Ok(());
+        let ws_writer_down = ws_writer.clone();
+        let counters_down = Arc::clone(&counters);
+        let mut down_task = tokio::spawn(async move {
+            loop {
+                match ws_reader.recv_binary(&ws_writer_down).await {
+                    Ok(Some(mut data)) => {
+                        if !data.is_empty() {
+                            down_crypto.decrypt_from_telegram(&mut data);
+                            down_crypto.encrypt_to_client(&mut data);
+                            clt_write
+                                .write_all(&data)
+                                .await
+                                .map_err(|err| format!("Ошибка записи клиенту Telegram: {err}"))?;
+                            counters_down
+                                .bytes_down
+                                .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => return Ok::<(), String>(()),
+                    Err(err) => return Err(format!("WS download error: {err}")),
+                }
+            }
+        });
+
+        let bridge_res: Result<(), String> = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                up_task.abort();
+                down_task.abort();
+                Ok(())
+            }
+            up_res = &mut up_task => {
+                down_task.abort();
+                match up_res {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(()),
+                }
+            }
+            down_res = &mut down_task => {
+                up_task.abort();
+                match down_res {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(()),
+                }
+            }
+        };
+
+        ws_writer.close_with_code(&[]).await;
+        return bridge_res;
     }
 
     // Optional TCP fallback to direct Telegram DC:443 when WS is unavailable.
     if cfg.tcp_fallback
-        && let Some(ip) = default_dc_ip(dc_id).map(str::to_owned).or(target_ip)
+        && let Some(ip) = default_dc_ip(dc_id).map(str::to_owned)
     {
+        let ws_reason = last_ws_err.as_deref().unwrap_or("WS handshake failed");
         let addr = format!("{ip}:443");
         let mut upstream = tokio::time::timeout(TCP_FALLBACK_TIMEOUT, TcpStream::connect(&addr))
             .await
-            .map_err(|_| format!("WS недоступен, таймаут TCP fallback к {addr}"))?
-            .map_err(|err| format!("WS недоступен, ошибка TCP fallback к {addr}: {err}"))?;
+            .map_err(|_| format!("WS ошибка ({ws_reason}); TCP fallback таймаут к {addr}"))?
+            .map_err(|err| {
+                format!("WS ошибка ({ws_reason}); TCP fallback ошибка к {addr}: {err}")
+            })?;
         let _ = upstream.set_nodelay(true);
 
         counters
@@ -506,10 +653,7 @@ async fn handle_client(
         if let Some(sink) = log_sink {
             sink(
                 "WARN",
-                &format!(
-                    "TG WS: DC{dc_id} перешёл на TCP fallback ({addr}): {}",
-                    last_ws_err.as_deref().unwrap_or("WS handshake failed")
-                ),
+                &format!("TG WS: DC{dc_id} перешёл на TCP fallback ({addr}): {ws_reason}"),
             );
         }
 
@@ -583,13 +727,41 @@ pub fn default_dc_ip(dc_id: u16) -> Option<&'static str> {
 }
 
 #[must_use]
-pub fn resolve_dc_ip(dc_id: u16, redirects: &BTreeMap<u16, String>) -> Option<String> {
+pub fn default_ws_ip(dc_id: u16) -> Option<&'static str> {
+    match dc_id {
+        1 | 3 => Some("149.154.174.100"),
+        2 | 4 | 203 => Some("149.154.167.220"),
+        5 => Some("149.154.170.100"),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn ws_ips_for_dc(dc_id: u16, redirects: &BTreeMap<u16, String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
     if let Some(ip) = redirects.get(&dc_id)
         && !ip.trim().is_empty()
     {
-        return Some(ip.trim().to_owned());
+        out.push(ip.trim().to_owned());
     }
-    default_dc_ip(dc_id).map(str::to_owned)
+    if let Some(def_ws) = default_ws_ip(dc_id)
+        && !out.iter().any(|x| x == def_ws)
+    {
+        out.push(def_ws.to_owned());
+    }
+    if matches!(dc_id, 2 | 4 | 203) {
+        for alt in ["149.154.167.222", "149.154.167.99"] {
+            if !out.iter().any(|x| x == alt) {
+                out.push(alt.to_owned());
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn resolve_dc_ip(dc_id: u16, redirects: &BTreeMap<u16, String>) -> Option<String> {
+    ws_ips_for_dc(dc_id, redirects).into_iter().next()
 }
 
 #[must_use]
@@ -632,8 +804,24 @@ pub fn decode_secret_hex(hex: &str) -> Option<[u8; 16]> {
 
 fn load_config_from_path(path: &Path) -> Option<TgWsConfig> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let cfg: TgWsConfig = serde_json::from_str(&raw).ok()?;
+    let mut cfg: TgWsConfig = serde_json::from_str(&raw).ok()?;
     cfg.validate().ok()?;
+    // Backfill official WS edge IPs for DC1/DC3/DC5 on older configs that only had DC2/DC4.
+    cfg.dc_redirects
+        .entry(1)
+        .or_insert_with(|| "149.154.174.100".to_owned());
+    cfg.dc_redirects
+        .entry(2)
+        .or_insert_with(|| "149.154.167.220".to_owned());
+    cfg.dc_redirects
+        .entry(3)
+        .or_insert_with(|| "149.154.174.100".to_owned());
+    cfg.dc_redirects
+        .entry(4)
+        .or_insert_with(|| "149.154.167.220".to_owned());
+    cfg.dc_redirects
+        .entry(5)
+        .or_insert_with(|| "149.154.170.100".to_owned());
     Some(cfg)
 }
 
@@ -672,12 +860,23 @@ mod tests {
     #[tokio::test]
     async fn service_starts_on_loopback_rejects_bad_handshake_and_stops_cleanly() {
         let svc = TgWsService::new(None);
-        let started = svc.start(Some(0), Some(false), None).await;
+        let started = svc
+            .start(
+                TgWsStartOptions {
+                    port: Some(0),
+                    tcp_fallback: Some(false),
+                    cf_proxy_enabled: Some(true),
+                    cf_proxy_domains: Some(vec![]),
+                },
+                None,
+            )
+            .await;
         assert!(started.is_ok());
         let Ok(status) = started else {
             return;
         };
         assert!(status.running);
+        assert!(status.cf_proxy_enabled);
         assert!(status.port > 0);
         assert!(
             status
@@ -700,5 +899,22 @@ mod tests {
 
         let stopped = svc.stop(None).await;
         assert!(!stopped.running);
+    }
+
+    #[test]
+    fn legacy_tgws_json_deserializes_with_cf_proxy_enabled_by_default() {
+        let legacy_json = r#"{
+            "port": 1443,
+            "secret_hex": "0123456789abcdef0123456789abcdef",
+            "tcp_fallback": true,
+            "dc_redirects": { "2": "149.154.167.220" }
+        }"#;
+        let parsed: Result<TgWsConfig, _> = serde_json::from_str(legacy_json);
+        assert!(parsed.is_ok());
+        if let Ok(cfg) = parsed {
+            assert!(cfg.cf_proxy_enabled);
+            assert!(cfg.cf_proxy_domains.is_empty());
+            assert!(cfg.validate().is_ok());
+        }
     }
 }

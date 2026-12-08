@@ -34,6 +34,7 @@ pub fn validate_config(config: &NexusConfig) -> Result<(), NexusError> {
         )));
     }
 
+    validate_backend_entry("nexus_engine", &config.backends.nexus_engine)?;
     validate_backend_entry("zapret2", &config.backends.zapret2)?;
     validate_backend_entry("mihomo", &config.backends.mihomo)?;
 

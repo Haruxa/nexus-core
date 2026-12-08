@@ -1,0 +1,21 @@
+[package]
+name = "nexus-windivert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Isolated Windows FFI layer for SHA256-verified WinDivert 2.2 capture and per-app PID attribution"
+
+[dependencies]
+nexus-engine = { path = "../nexus-engine" }
+nexus-types = { path = "../nexus-types" }
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

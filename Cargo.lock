@@ -918,9 +918,11 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "native-tls",
  "nexus-backend",
  "nexus-config",
  "nexus-core",
+ "nexus-engine",
  "nexus-health",
  "nexus-lab",
  "nexus-platform",
@@ -930,12 +932,14 @@ dependencies = [
  "nexus-storage",
  "nexus-tgws",
  "nexus-types",
+ "nexus-windivert",
  "nexus-zapret",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-native-tls",
  "tokio-tungstenite 0.26.2",
  "uuid",
  "zip",
@@ -997,6 +1001,20 @@ dependencies = [
  "async-trait",
  "nexus-types",
  "serde",
+ "tokio",
+]
+
+[[package]]
+name = "nexus-engine"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "nexus-backend",
+ "nexus-config",
+ "nexus-policy",
+ "nexus-types",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1111,6 +1129,16 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "nexus-windivert"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "nexus-engine",
+ "nexus-types",
+ "sha2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

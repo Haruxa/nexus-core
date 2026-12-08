@@ -1,4 +1,4 @@
-name: Release Nexus Core
+name: Release NexusCore
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows x64 binaries (nexusd + nexus CLI)
+    name: Build Windows x64 binaries (NexusCore + nexusctl CLI)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,19 +26,19 @@ jobs:
           cargo test --workspace --locked
 
       - name: Build release binaries
-        run: cargo build --release --locked --bin nexusd --bin nexus
+        run: cargo build --release --locked --bin NexusCore --bin nexusctl
 
       - name: Prepare release assets and SHA256SUMS.txt
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
-          Copy-Item target/release/nexusd.exe release-assets/nexusd-windows-x64.exe
-          Copy-Item target/release/nexus.exe release-assets/nexus-windows-x64.exe
-          $h1 = (Get-FileHash release-assets/nexusd-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $h2 = (Get-FileHash release-assets/nexus-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item target/release/NexusCore.exe release-assets/NexusCore-windows-x64.exe
+          Copy-Item target/release/nexusctl.exe release-assets/nexusctl-windows-x64.exe
+          $h1 = (Get-FileHash release-assets/NexusCore-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash release-assets/nexusctl-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
-            "$h1  nexusd-windows-x64.exe"
-            "$h2  nexus-windows-x64.exe"
+            "$h1  NexusCore-windows-x64.exe"
+            "$h2  nexusctl-windows-x64.exe"
           ) | Set-Content -Path release-assets/SHA256SUMS.txt -Encoding ASCII
 
       - name: Publish GitHub Release
@@ -46,7 +46,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/nexusd-windows-x64.exe
-            release-assets/nexus-windows-x64.exe
+            release-assets/NexusCore-windows-x64.exe
+            release-assets/nexusctl-windows-x64.exe
             release-assets/SHA256SUMS.txt
           generate_release_notes: true

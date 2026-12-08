@@ -1,4 +1,4 @@
-//! Unprivileged CLI client (`nexus`) for Nexus Core local API v1.
+//! Unprivileged CLI client (`nexusctl`) for NexusCore local API v1.
 //!
 //! Security invariants:
 //! - Reads API token exclusively from `NEXUS_API_TOKEN` environment variable (never CLI flags/args).
@@ -14,7 +14,7 @@ use nexus_types::{API_MAJOR_VERSION, CURRENT_SCHEMA_VERSION, NexusError};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
-#[command(name = "nexus", about = "Nexus Core unprivileged CLI client")]
+#[command(name = "nexusctl", about = "NexusCore unprivileged CLI client")]
 struct Cli {
     /// Local API base URL (loopback only, e.g. http://127.0.0.1:17777).
     #[arg(long, default_value = "http://127.0.0.1:17777", global = true)]

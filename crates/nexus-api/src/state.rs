@@ -8,14 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nexus_backend::BackendRegistry;
 use nexus_config::ConfigSnapshot;
 use nexus_core::Supervisor;
+use nexus_engine::{DesyncStrategy, NexusEngineAdapter};
 use nexus_radar_server::RadarConsent;
 use nexus_storage::NexusStorage;
 use nexus_tgws::TgWsService;
-use nexus_types::{ErrorCode, OperationId, ServiceHealthObservation};
+use nexus_types::{BackendId, ErrorCode, OperationId, ServiceHealthObservation};
+use nexus_windivert::{WinDivertTransport, WindowsProcessResolver};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::auth::ApiToken;
+use crate::flowseal_sync::default_flowseal_dir;
+use crate::windivert_sync::default_windivert_dir;
 
 /// Maximum tracked operations kept in bounded memory.
 const MAX_TRACKED_OPERATIONS: usize = 256;
@@ -56,6 +60,7 @@ pub struct ApiState {
     pub token: ApiToken,
     pub supervisor: Arc<Supervisor>,
     pub registry: Arc<BackendRegistry>,
+    pub native_engine: Arc<NexusEngineAdapter>,
     pub storage: Arc<NexusStorage>,
     pub tgws: Arc<TgWsService>,
     pub active_config: Arc<RwLock<ConfigSnapshot>>,
@@ -90,10 +95,23 @@ impl ApiState {
         let tgws_cfg_path = None;
         #[cfg(not(test))]
         let tgws_cfg_path = TgWsService::default_config_path();
+        let native_engine = Arc::new(NexusEngineAdapter::new(
+            Arc::new(WinDivertTransport::with_search_dirs(vec![
+                default_windivert_dir(),
+                default_flowseal_dir(),
+            ])),
+            Arc::new(WindowsProcessResolver::new()),
+            DesyncStrategy::default(),
+        ));
+        if registry.get(BackendId::NexusEngine).is_none() {
+            let _ = registry
+                .register(Arc::clone(&native_engine) as Arc<dyn nexus_backend::BackendAdapter>);
+        }
         let state = Self {
             token,
             supervisor,
             registry,
+            native_engine,
             storage,
             tgws: Arc::new(TgWsService::new(tgws_cfg_path)),
             active_config: Arc::new(RwLock::new(initial_config)),

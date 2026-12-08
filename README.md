@@ -1,8 +1,8 @@
 <div align="center">
 
-# Nexus. Core (`nexus-core`)
+# NexusCore (`nexus-core`)
 
-**Standalone Rust control plane (`nexusd` daemon, `nexus` CLI, and local `/v1` HTTP/WebSocket API) for network bypass strategy orchestration, Clash/Mihomo rule conversion, and built-in Telegram WebSocket proxy.**
+**Standalone Rust core daemon (`NexusCore.exe`), native DPI-bypass engine (`nexus-engine`), `nexusctl` CLI, and local `/v1` HTTP/WebSocket API for bypass orchestration, Clash/Mihomo rule conversion, and built-in Telegram WebSocket + CF-Proxy.**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](Cargo.toml)
@@ -15,13 +15,13 @@
 
 ## Architecture Overview
 
-**Nexus.** follows a decoupled **Control Plane + verified Data Plane** architecture (similar to `mihomo` + `clash-party`).
-The graphical client lives in its own repository — **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)** — which spawns `nexusd.exe` as a managed sidecar process and communicates exclusively over the loopback `/v1` API (`127.0.0.1`).
+**Nexus.** follows a decoupled **Client (`Nexus.exe`) + Core (`NexusCore.exe`)** architecture (similar to `clash-party` + `mihomo`).
+The graphical client lives in its own repository — **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)** — which spawns `NexusCore.exe` as a managed sidecar process and communicates exclusively over the loopback `/v1` API (`127.0.0.1`).
 
 <div align="center">
-  <img src="docs/images/client-preview.png" alt="Nexus. Desktop client powered by nexus-core" width="320" />
+  <img src="docs/images/client-preview.png" alt="Nexus. desktop app powered by NexusCore" width="320" />
   <br />
-  <sub>The <a href="https://github.com/Haruxa/nexus-desktop">Nexus. Desktop</a> client powered by the <code>nexusd</code> daemon</sub>
+  <sub>The <a href="https://github.com/Haruxa/nexus-desktop">Nexus.</a> desktop app powered by <code>NexusCore.exe</code></sub>
 </div>
 
 ---
@@ -46,7 +46,7 @@ The graphical client lives in its own repository — **[Haruxa/nexus-desktop](ht
     </td>
     <td width="50%" valign="top">
       <h3>🛡️ Versioned Config & Local API v1</h3>
-      SQLite WAL configuration storage with revision history, Time Machine snapshots with SHA256 integrity checks and 1-click rollback, loopback-only <code>/v1</code> HTTP/WS API with constant-time Bearer token auth and anti-CSRF <code>Origin</code> checks, plus the <code>nexus</code> CLI.
+      SQLite WAL configuration storage with revision history, Time Machine snapshots with SHA256 integrity checks and 1-click rollback, loopback-only <code>/v1</code> HTTP/WS API with constant-time Bearer token auth and anti-CSRF <code>Origin</code> checks, plus the <code>nexusctl</code> CLI.
     </td>
   </tr>
 </table>
@@ -55,7 +55,7 @@ The graphical client lives in its own repository — **[Haruxa/nexus-desktop](ht
 
 ## Stack & Upstream Components
 
-The entire `nexus-core` workspace (18 Rust crates across `crates/` and `apps/radar-server`) is built on **Rust (Edition 2024)** with `unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and license verification via [`deny.toml`](deny.toml).
+The entire `nexus-core` workspace (20 Rust crates across `crates/` and `apps/radar-server`) is built on **Rust (Edition 2024)** with `unsafe_code = "forbid"` (except isolated WinDivert FFI in `nexus-windivert`), `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and license verification via [`deny.toml`](deny.toml).
 
 | Component / Upstream | Role in Nexus. | Pinned Version / Commit | License |
 |---|---|---|---|
@@ -63,7 +63,7 @@ The entire `nexus-core` workspace (18 Rust crates across `crates/` and `apps/rad
 | **[Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)** | Baseline strategy profiles (`general*.bat`), downloaded & SHA256-verified client-side | `2.0.0` (`7c8937de`) | `MIT` |
 | **[bol-van/zapret2](https://github.com/bol-van/zapret2)** | Official `winws2.exe` packet engine (unmodified, never redistributed here) | `v1.0.7` (`038c97e5`) | `MIT` |
 | **[basil00/WinDivert](https://github.com/basil00/WinDivert)** | Windows packet capture driver (`WinDivert64.sys`, Authenticode `Valid`) | `v2.2.2` (`1789526e`) | `LGPL-3.0-or-later / GPL-2.0` |
-| **[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)** | Protocol reference for MTProto obfuscated2 + `wss://kws*.web.telegram.org/apiws` implemented in native Rust (`nexus-tgws`) | `main` (`3fc8b9ee`) | `MIT` |
+| **[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)** | Protocol reference for MTProto obfuscated2 + `wss://kws*.web.telegram.org/apiws` + Cloudflare Proxy (`WSS 443` / `WS 80`) implemented in native Rust (`nexus-tgws`) | `v1.12.0` (`3fc8b9ee`) | `MIT` |
 | **[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)** | Optional proxy backend adapter & Clash/Mihomo declarative rule schema | `v1.19.34` (`0455d0d2`) | `GPL-3.0-only` |
 
 See [`third_party/source-manifest.md`](third_party/source-manifest.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the complete provenance, commit, and hash registry.
@@ -83,29 +83,29 @@ See [`third_party/source-manifest.md`](third_party/source-manifest.md) and [`THI
 ## Build & Run
 
 ```powershell
-# Quality checks and unit/integration tests (18 crates)
+# Quality checks and unit/integration tests (20 crates)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Release build for nexusd daemon and nexus CLI
-cargo build --release --bin nexusd --bin nexus
+# Release build for NexusCore daemon and nexusctl CLI
+cargo build --release --bin NexusCore --bin nexusctl
 ```
 
-Run the daemon manually:
+Run the core manually:
 ```powershell
-.\target\release\nexusd.exe --port 17777 --persistent-db
+.\target\release\NexusCore.exe --port 17777 --persistent-db
 ```
 
-Run in managed sidecar mode (invoked by **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)**):
+Run in managed sidecar mode (invoked by **[Haruxa/nexus-desktop](https://github.com/Haruxa/nexus-desktop)** `Nexus.exe`):
 ```powershell
 $env:NEXUS_API_TOKEN = "<64-hex-session-token>"
-.\target\release\nexusd.exe --port 0 --persistent-db --ready-json --exit-on-stdin-eof
+.\target\release\NexusCore.exe --port 0 --persistent-db --ready-json --exit-on-stdin-eof
 ```
 
 ---
 
 ## License
 
-**Nexus. Core** is licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the full text.
+**NexusCore** is licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the full text.
 Third-party copyrights and licenses remain with their respective authors — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

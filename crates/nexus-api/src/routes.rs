@@ -12,6 +12,7 @@ use nexus_config::{
     MAX_CONFIG_BYTES, NexusConfig, RuleAction, parse_and_validate, validate_config,
 };
 use nexus_core::{CancelSignal, plan_config_diff};
+use nexus_engine::DesyncStrategy;
 use nexus_health::run_doctor;
 use nexus_lab::{ReplayScenario, SyntheticPacketFixture, run_offline_replay};
 use nexus_plugin::PluginSandboxPolicy;
@@ -44,6 +45,7 @@ use crate::flowseal_sync::{
     download_and_sync_flowseal, scan_staged_flowseal,
 };
 use crate::state::{ApiState, OperationRecord, OperationState};
+use crate::windivert_sync::{default_windivert_dir, download_and_verify_windivert};
 
 /// Constructs the `/v1` API router with bounded request body size and strict local-only CORS.
 pub fn build_router(state: ApiState) -> Router {
@@ -51,6 +53,9 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/v1/version", get(get_version))
         .route("/v1/status", get(get_status))
         .route("/v1/backends", get(get_backends))
+        .route("/v1/engine/status", get(get_engine_status))
+        .route("/v1/engine/strategy", post(post_engine_strategy))
+        .route("/v1/engine/sync-driver", post(post_engine_sync_driver))
         .route("/v1/config", get(get_config).put(put_config))
         .route("/v1/config/validate", post(post_config_validate))
         .route("/v1/config/plan", post(post_config_plan))
@@ -339,6 +344,7 @@ async fn put_config(
             Err(err) => return error_response(&err, req_id),
         };
     *state.active_config.write().await = committed.clone();
+    let _ = state.native_engine.reload(&committed).await;
     state.supervisor.events().publish(
         EventKind::ConfigApplied,
         Some(committed.revision),
@@ -398,7 +404,8 @@ async fn post_doctor_run(State(state): State<ApiState>, headers: HeaderMap) -> R
     if let Err(err) = verify_request_auth(&headers, &state.token) {
         return error_response(&err, req_id);
     }
-    let report = run_doctor(&state.registry, &[]);
+    let observed = state.service_health.read().await.clone();
+    let report = run_doctor(&state.registry, &observed);
     Json(report).into_response()
 }
 
@@ -468,30 +475,64 @@ async fn post_health_probe(State(state): State<ApiState>, headers: HeaderMap) ->
 
 async fn probe_tcp_service(service_id: &str, host_port: &str) -> ServiceHealthObservation {
     let started = Instant::now();
-    let timeout = Duration::from_secs(3);
+    let timeout = Duration::from_secs(4);
     let observed = now_unix_ms_u64();
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(host_port)).await {
-        Ok(Ok(stream)) => {
+    let domain = host_port.split(':').next().unwrap_or(host_port);
+
+    let tcp = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(host_port)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            return ServiceHealthObservation {
+                service_id: service_id.to_string(),
+                state: ServiceHealthState::Unavailable,
+                observed_at_unix_ms: Some(observed),
+                evidence: Some(format!("TCP ошибка: {err}")),
+            };
+        }
+        Err(_) => {
+            return ServiceHealthObservation {
+                service_id: service_id.to_string(),
+                state: ServiceHealthState::Unavailable,
+                observed_at_unix_ms: Some(observed),
+                evidence: Some("TCP таймаут (> 4000 мс)".to_string()),
+            };
+        }
+    };
+
+    // Perform a real TLS handshake so DPI SNI resets/drops are honestly detected as Unavailable!
+    let connector = match native_tls::TlsConnector::new() {
+        Ok(c) => tokio_native_tls::TlsConnector::from(c),
+        Err(err) => {
+            return ServiceHealthObservation {
+                service_id: service_id.to_string(),
+                state: ServiceHealthState::Unknown,
+                observed_at_unix_ms: Some(observed),
+                evidence: Some(format!("TLS init error: {err}")),
+            };
+        }
+    };
+
+    match tokio::time::timeout(timeout, connector.connect(domain, tcp)).await {
+        Ok(Ok(_tls_stream)) => {
             let elapsed_ms = started.elapsed().as_millis();
-            drop(stream);
             ServiceHealthObservation {
                 service_id: service_id.to_string(),
                 state: ServiceHealthState::Healthy,
                 observed_at_unix_ms: Some(observed),
-                evidence: Some(format!("TCP 443 OK ({elapsed_ms} мс)")),
+                evidence: Some(format!("TLS 443 OK ({elapsed_ms} мс)")),
             }
         }
         Ok(Err(err)) => ServiceHealthObservation {
             service_id: service_id.to_string(),
             state: ServiceHealthState::Unavailable,
             observed_at_unix_ms: Some(observed),
-            evidence: Some(format!("TCP ошибка: {err}")),
+            evidence: Some(format!("TLS заблокирован / ошибка: {err}")),
         },
         Err(_) => ServiceHealthObservation {
             service_id: service_id.to_string(),
             state: ServiceHealthState::Unavailable,
             observed_at_unix_ms: Some(observed),
-            evidence: Some("TCP таймаут (> 3000 мс)".to_string()),
+            evidence: Some("TLS таймаут (> 4000 мс — вероятно DPI-блок SNI)".to_string()),
         },
     }
 }
@@ -1076,6 +1117,7 @@ async fn post_snapshot_create(
             Err(err) => return error_response(&err, req_id),
         };
     *state.active_config.write().await = committed.clone();
+    let _ = state.native_engine.reload(&committed).await;
     state.supervisor.events().publish(
         EventKind::ConfigApplied,
         Some(committed.revision),
@@ -1219,6 +1261,7 @@ async fn post_snapshot_restore(
         Err(err) => return error_response(&err, req_id),
     };
     *state.active_config.write().await = committed.clone();
+    let _ = state.native_engine.reload(&committed).await;
     state.supervisor.events().publish(
         EventKind::ConfigApplied,
         Some(committed.revision),
@@ -1335,6 +1378,8 @@ async fn post_core_stop(State(state): State<ApiState>, headers: HeaderMap) -> Re
 struct TgWsStartRequest {
     port: Option<u16>,
     tcp_fallback: Option<bool>,
+    cf_proxy_enabled: Option<bool>,
+    cf_proxy_domains: Option<Vec<String>>,
 }
 
 fn make_tgws_log_sink(state: &ApiState) -> nexus_tgws::TgWsLogSink {
@@ -1365,7 +1410,15 @@ async fn post_tgws_start(
     let sink = make_tgws_log_sink(&state);
     match state
         .tgws
-        .start(body.port, body.tcp_fallback, Some(sink))
+        .start(
+            nexus_tgws::TgWsStartOptions {
+                port: body.port,
+                tcp_fallback: body.tcp_fallback,
+                cf_proxy_enabled: body.cf_proxy_enabled,
+                cf_proxy_domains: body.cf_proxy_domains,
+            },
+            Some(sink),
+        )
         .await
     {
         Ok(status) => Json(status).into_response(),
@@ -1515,6 +1568,7 @@ async fn post_rules_import_clash(
     };
 
     *state.active_config.write().await = committed.clone();
+    let _ = state.native_engine.reload(&committed).await;
     state
         .push_log(
             "INFO",
@@ -1533,6 +1587,134 @@ async fn post_rules_import_clash(
         config_snapshot: Some(committed.redacted()),
     })
     .into_response()
+}
+
+async fn get_engine_status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+    Json(build_engine_status_json(&state)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineStrategyUpdateRequest {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    strategy: Option<DesyncStrategy>,
+}
+
+async fn post_engine_strategy(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<EngineStrategyUpdateRequest>,
+) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+
+    let next = if let Some(strat) = body.strategy {
+        if strat.name.trim().is_empty() {
+            return error_response(
+                &NexusError::validation("strategy.name must not be empty"),
+                req_id,
+            );
+        }
+        if !(1..=12).contains(&strat.fake_repeats) {
+            return error_response(
+                &NexusError::validation("strategy.fake_repeats must be within 1..=12"),
+                req_id,
+            );
+        }
+        if !(1..=128).contains(&strat.split_pos) {
+            return error_response(
+                &NexusError::validation("strategy.split_pos must be within 1..=128"),
+                req_id,
+            );
+        }
+        if strat.seqovl > 1400 {
+            return error_response(
+                &NexusError::validation("strategy.seqovl must be within 0..=1400"),
+                req_id,
+            );
+        }
+        strat
+    } else if let Some(preset) = body.preset.as_deref() {
+        DesyncStrategy::preset(preset.trim())
+    } else {
+        return error_response(
+            &NexusError::validation("provide either 'preset' or 'strategy'"),
+            req_id,
+        );
+    };
+
+    let name = next.name.clone();
+    state.native_engine.set_strategy(next);
+    state
+        .push_log(
+            "INFO",
+            "engine",
+            format!("Нативный Rust-движок: стратегия '{name}' применена атомарно (hot-reload)"),
+        )
+        .await;
+    Json(build_engine_status_json(&state)).into_response()
+}
+
+async fn post_engine_sync_driver(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+    let dir = default_windivert_dir();
+    match download_and_verify_windivert(&dir).await {
+        Ok(sync) => {
+            state
+                .push_log(
+                    "INFO",
+                    "engine",
+                    format!(
+                        "Официальный драйвер WinDivert {} проверен по SHA256 ({})",
+                        sync.version, sync.dir
+                    ),
+                )
+                .await;
+            Json(json!({
+                "sync": sync,
+                "engine": build_engine_status_json(&state),
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            state
+                .push_log(
+                    "ERR",
+                    "engine",
+                    format!("Ошибка загрузки официального WinDivert 2.2.2: {err}"),
+                )
+                .await;
+            error_response(&err, req_id)
+        }
+    }
+}
+
+fn build_engine_status_json(state: &ApiState) -> serde_json::Value {
+    let status = state.native_engine.status();
+    let caps = state.native_engine.capabilities();
+    let strategy = state.native_engine.current_strategy();
+    let stats = state.native_engine.stats_snapshot();
+    json!({
+        "backend_id": status.id,
+        "version": status.version,
+        "trust": status.trust,
+        "available": status.available,
+        "reason": status.reason,
+        "capabilities": caps,
+        "strategy": strategy,
+        "stats": stats,
+    })
 }
 
 async fn get_operation(
@@ -2306,5 +2488,43 @@ mod tests {
         assert_eq!(clash_json["report"]["converted_count"], json!(2));
         assert_eq!(clash_json["report"]["skipped_process_count"], json!(1));
         assert_eq!(clash_json["report"]["suggested_dns_mode"], json!("doh"));
+
+        // Native Rust engine status & atomic strategy hot-reload contract.
+        let eng_status = match client
+            .get(format!("{base}/v1/engine/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("engine status failed: {e}"),
+        };
+        assert_eq!(eng_status.status(), StatusCode::OK);
+        let eng_json: serde_json::Value = match eng_status.json().await {
+            Ok(v) => v,
+            Err(e) => panic!("engine status json failed: {e}"),
+        };
+        assert_eq!(eng_json["backend_id"], json!("nexus_engine"));
+        assert_eq!(eng_json["capabilities"]["reload_scope"], json!("atomic"));
+
+        let eng_update = match client
+            .post(format!("{base}/v1/engine/strategy"))
+            .header("Authorization", &auth)
+            .json(&json!({ "preset": "sni_shield" }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("engine strategy update failed: {e}"),
+        };
+        assert_eq!(eng_update.status(), StatusCode::OK);
+        let eng_upd_json: serde_json::Value = match eng_update.json().await {
+            Ok(v) => v,
+            Err(e) => panic!("engine update json failed: {e}"),
+        };
+        assert_eq!(
+            eng_upd_json["strategy"]["tls_method"],
+            json!("host_fake_split")
+        );
     }
 }

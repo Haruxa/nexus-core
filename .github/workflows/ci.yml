@@ -24,7 +24,7 @@ jobs:
       - name: Unit & contract tests
         run: cargo test --workspace --locked
       - name: Build release binaries
-        run: cargo build --release --locked --bin nexusd --bin nexus
+        run: cargo build --release --locked --bin NexusCore --bin nexusctl
 
   rust-linux:
     name: Rust check & test (Linux)

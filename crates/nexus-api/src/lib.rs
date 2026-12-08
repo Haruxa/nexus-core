@@ -11,6 +11,7 @@ pub mod custom_strategies;
 pub mod flowseal_sync;
 pub mod routes;
 pub mod state;
+pub mod windivert_sync;
 
 pub use auth::ApiToken;
 pub use routes::build_router;

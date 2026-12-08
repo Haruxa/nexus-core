@@ -64,6 +64,8 @@ pub struct StartupConfig {
 #[serde(deny_unknown_fields)]
 pub struct BackendsConfig {
     #[serde(default)]
+    pub nexus_engine: BackendEntryConfig,
+    #[serde(default)]
     pub zapret2: BackendEntryConfig,
     #[serde(default)]
     pub mihomo: BackendEntryConfig,

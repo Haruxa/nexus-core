@@ -7,6 +7,8 @@ members = [
     "crates/nexus-core",
     "crates/nexus-platform",
     "crates/nexus-zapret",
+    "crates/nexus-engine",
+    "crates/nexus-windivert",
     "crates/nexus-mihomo",
     "crates/nexus-tgws",
     "crates/nexus-storage",

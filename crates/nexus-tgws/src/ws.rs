@@ -1,14 +1,20 @@
-//! Minimal RFC 6455 TLS WebSocket client targeting Telegram's `/apiws` endpoints.
-//! Connects directly to a configured DC IP while presenting the Telegram `kws{dc}.web.telegram.org`
-//! TLS SNI and HTTP `Host` header.
+//! Minimal RFC 6455 TLS/plain WebSocket client targeting Telegram's `/apiws` endpoints
+//! (both direct `kws{dc}.web.telegram.org` over TLS 443 and Cloudflare Proxy endpoints
+//! `kws{dc}.{cf_domain}` over TLS 443 or HTTP 80 fallback).
 
+use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use rand::RngCore;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Chain,
+    ReadHalf, WriteHalf,
+};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio_native_tls::TlsStream;
 
 const OP_CONT: u8 = 0x0;
@@ -20,13 +26,40 @@ const OP_PONG: u8 = 0xA;
 
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 64;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Error returned while opening or operating a Telegram WebSocket connection.
 #[derive(Debug)]
 pub struct WsError {
     pub status_code: Option<u16>,
+    pub is_timeout: bool,
     pub message: String,
+}
+
+impl WsError {
+    fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            status_code: None,
+            is_timeout: true,
+            message: message.into(),
+        }
+    }
+
+    fn io(message: impl Into<String>) -> Self {
+        Self {
+            status_code: None,
+            is_timeout: false,
+            message: message.into(),
+        }
+    }
+
+    fn http(status_code: u16, message: impl Into<String>) -> Self {
+        Self {
+            status_code: Some(status_code),
+            is_timeout: false,
+            message: message.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for WsError {
@@ -56,41 +89,264 @@ impl<S> std::fmt::Debug for RawWsClient<S> {
     }
 }
 
+/// Unified RFC 6455 WebSocket stream over either TLS (port 443) or plain TCP (port 80).
+#[derive(Debug)]
+pub enum WsStream {
+    Tls(Box<RawWsClient<TlsStream<TcpStream>>>),
+    Plain(RawWsClient<TcpStream>),
+}
+
+/// Independent cancel-safe read half of a split `WsStream`.
+#[derive(Debug)]
+pub enum WsReader {
+    Tls(Box<RawWsReader<TlsStream<TcpStream>>>),
+    Plain(RawWsReader<TcpStream>),
+}
+
+/// Independent cloneable write half of a split `WsStream` (atomic frame writes + flush).
+#[derive(Debug, Clone)]
+pub enum WsWriter {
+    Tls(Arc<Mutex<RawWsWriter<TlsStream<TcpStream>>>>),
+    Plain(Arc<Mutex<RawWsWriter<TcpStream>>>),
+}
+
+/// Read half of a generic `RawWsClient<S>`, preserving any leftover bytes buffered during handshake.
+pub struct RawWsReader<S> {
+    reader: BufReader<Chain<Cursor<Vec<u8>>, ReadHalf<S>>>,
+    closed: bool,
+    frag: Vec<u8>,
+}
+
+impl<S> std::fmt::Debug for RawWsReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawWsReader")
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Write half of a generic `RawWsClient<S>`.
+pub struct RawWsWriter<S> {
+    writer: WriteHalf<S>,
+    closed: bool,
+}
+
+impl<S> std::fmt::Debug for RawWsWriter<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawWsWriter")
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WsStream {
+    /// Splits this WebSocket into independent full-duplex reader and writer halves so concurrent
+    /// uploads never cancel an in-flight frame read (avoiding `tokio::select!` cancel-safety bugs).
+    #[must_use]
+    pub fn into_split(self) -> (WsReader, WsWriter) {
+        match self {
+            Self::Tls(ws) => {
+                let (r, w) = ws.into_split();
+                (
+                    WsReader::Tls(Box::new(r)),
+                    WsWriter::Tls(Arc::new(Mutex::new(w))),
+                )
+            }
+            Self::Plain(ws) => {
+                let (r, w) = ws.into_split();
+                (WsReader::Plain(r), WsWriter::Plain(Arc::new(Mutex::new(w))))
+            }
+        }
+    }
+
+    /// Sends one client-masked binary WebSocket frame.
+    pub async fn send_binary(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        match self {
+            Self::Tls(ws) => ws.send_binary(payload).await,
+            Self::Plain(ws) => ws.send_binary(payload).await,
+        }
+    }
+
+    /// Reads the next complete binary/text WebSocket message, transparently handling `PING`.
+    pub async fn recv_binary(&mut self) -> Result<Option<Vec<u8>>, WsError> {
+        match self {
+            Self::Tls(ws) => ws.recv_binary().await,
+            Self::Plain(ws) => ws.recv_binary().await,
+        }
+    }
+
+    /// Sends a close frame and shuts down the underlying stream.
+    pub async fn close(&mut self) {
+        match self {
+            Self::Tls(ws) => ws.close().await,
+            Self::Plain(ws) => ws.close().await,
+        }
+    }
+}
+
+impl WsWriter {
+    /// Sends one client-masked binary WebSocket frame and flushes the stream.
+    pub async fn send_binary(&self, payload: &[u8]) -> Result<(), WsError> {
+        match self {
+            Self::Tls(w) => w.lock().await.send_frame(OP_BINARY, payload).await,
+            Self::Plain(w) => w.lock().await.send_frame(OP_BINARY, payload).await,
+        }
+    }
+
+    /// Sends a CLOSE frame (with optional 2-byte status code) and shuts down the write half.
+    pub async fn close_with_code(&self, code: &[u8]) {
+        match self {
+            Self::Tls(w) => w.lock().await.close_with_code(code).await,
+            Self::Plain(w) => w.lock().await.close_with_code(code).await,
+        }
+    }
+}
+
+impl WsReader {
+    /// Reads the next complete binary/text WebSocket message without ever being interrupted
+    /// by concurrent uploads. Automatically replies to `PING` and `CLOSE` using `writer`.
+    pub async fn recv_binary(&mut self, writer: &WsWriter) -> Result<Option<Vec<u8>>, WsError> {
+        match (self, writer) {
+            (Self::Tls(r), WsWriter::Tls(w)) => r.recv_binary(w).await,
+            (Self::Plain(r), WsWriter::Plain(w)) => r.recv_binary(w).await,
+            _ => Err(WsError::io("mismatched WsReader/WsWriter variants")),
+        }
+    }
+}
+
+impl<S> RawWsWriter<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    pub async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
+        if self.closed {
+            return Err(WsError::io("WebSocket is closed"));
+        }
+        let frame = encode_client_frame(opcode, payload);
+        self.writer
+            .write_all(&frame)
+            .await
+            .map_err(|err| WsError::io(format!("WS send failed: {err}")))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|err| WsError::io(format!("WS flush failed: {err}")))?;
+        Ok(())
+    }
+
+    pub async fn close_with_code(&mut self, code: &[u8]) {
+        if !self.closed {
+            self.closed = true;
+            let frame = encode_client_frame(OP_CLOSE, code);
+            let _ = self.writer.write_all(&frame).await;
+            let _ = self.writer.flush().await;
+        }
+        let _ = self.writer.shutdown().await;
+    }
+}
+
+impl<S> RawWsReader<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub async fn recv_binary(
+        &mut self,
+        writer: &Arc<Mutex<RawWsWriter<S>>>,
+    ) -> Result<Option<Vec<u8>>, WsError> {
+        while !self.closed {
+            let Some((opcode, fin, payload)) = read_raw_frame_from(&mut self.reader).await? else {
+                self.closed = true;
+                return Ok(None);
+            };
+
+            match opcode {
+                OP_CLOSE => {
+                    self.closed = true;
+                    let close_code = if payload.len() >= 2 {
+                        &payload[..2]
+                    } else {
+                        &[]
+                    };
+                    writer.lock().await.close_with_code(close_code).await;
+                    return Ok(None);
+                }
+                OP_PING => {
+                    let _ = writer.lock().await.send_frame(OP_PONG, &payload).await;
+                }
+                OP_PONG => {}
+                OP_CONT | OP_TEXT | OP_BINARY => {
+                    if fin && self.frag.is_empty() {
+                        return Ok(Some(payload));
+                    }
+                    self.frag.extend_from_slice(&payload);
+                    if self.frag.len() > MAX_MESSAGE_LEN {
+                        return Err(WsError::io(format!(
+                            "WS fragmented message exceeded {MAX_MESSAGE_LEN} bytes"
+                        )));
+                    }
+                    if fin {
+                        return Ok(Some(std::mem::take(&mut self.frag)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl RawWsClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `connect_ip:443` with TLS SNI and HTTP `Host` set to `domain`,
     /// then performs an RFC 6455 WebSocket upgrade on `path` (`Sec-WebSocket-Protocol: binary`).
     pub async fn connect_tls(connect_ip: &str, domain: &str, path: &str) -> Result<Self, WsError> {
-        let addr = format!("{connect_ip}:443");
-        let tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&addr))
+        Self::connect_tls_timeout(connect_ip, domain, path, HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Connects over TLS to `connect_host:443` with an explicit handshake timeout.
+    pub async fn connect_tls_timeout(
+        connect_host: &str,
+        domain: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Self, WsError> {
+        let addr = format!("{connect_host}:443");
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
             .await
-            .map_err(|_| WsError {
-                status_code: None,
-                message: format!("TCP connect timeout to {addr}"),
-            })?
-            .map_err(|err| WsError {
-                status_code: None,
-                message: format!("TCP connect failed to {addr}: {err}"),
-            })?;
+            .map_err(|_| WsError::timeout(format!("TCP connect timeout to {addr}")))?
+            .map_err(|err| WsError::io(format!("TCP connect failed to {addr}: {err}")))?;
         let _ = tcp.set_nodelay(true);
 
-        let connector = native_tls::TlsConnector::new().map_err(|err| WsError {
-            status_code: None,
-            message: format!("TLS connector init failed: {err}"),
-        })?;
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|err| WsError::io(format!("TLS connector init failed: {err}")))?;
         let tls_connector = tokio_native_tls::TlsConnector::from(connector);
 
-        let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_connector.connect(domain, tcp))
+        let tls = tokio::time::timeout(timeout, tls_connector.connect(domain, tcp))
             .await
-            .map_err(|_| WsError {
-                status_code: None,
-                message: format!("TLS handshake timeout for {domain}"),
-            })?
-            .map_err(|err| WsError {
-                status_code: None,
-                message: format!("TLS handshake failed for {domain}: {err}"),
-            })?;
+            .map_err(|_| WsError::timeout(format!("TLS handshake timeout for {domain}")))?
+            .map_err(|err| WsError::io(format!("TLS handshake failed for {domain}: {err}")))?;
 
-        Self::handshake_over_stream(tls, domain, path).await
+        Self::handshake_over_stream_timeout(tls, domain, path, timeout).await
+    }
+}
+
+impl RawWsClient<TcpStream> {
+    /// Connects over plain TCP to `connect_host:port` (typically port 80 for CF-proxy HTTP fallback)
+    /// and performs an RFC 6455 WebSocket upgrade with `Host: {domain}`.
+    pub async fn connect_plain_timeout(
+        connect_host: &str,
+        port: u16,
+        domain: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Self, WsError> {
+        let addr = format!("{connect_host}:{port}");
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| WsError::timeout(format!("TCP connect timeout to {addr}")))?
+            .map_err(|err| WsError::io(format!("TCP connect failed to {addr}: {err}")))?;
+        let _ = tcp.set_nodelay(true);
+
+        Self::handshake_over_stream_timeout(tcp, domain, path, timeout).await
     }
 }
 
@@ -100,9 +356,19 @@ where
 {
     /// Performs the HTTP/1.1 WebSocket upgrade handshake over an arbitrary stream.
     pub async fn handshake_over_stream(
+        stream: S,
+        domain: &str,
+        path: &str,
+    ) -> Result<Self, WsError> {
+        Self::handshake_over_stream_timeout(stream, domain, path, HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Performs the HTTP/1.1 WebSocket upgrade handshake over an arbitrary stream with an explicit timeout.
+    pub async fn handshake_over_stream_timeout(
         mut stream: S,
         domain: &str,
         path: &str,
+        timeout: Duration,
     ) -> Result<Self, WsError> {
         let mut key_bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut key_bytes);
@@ -120,29 +386,17 @@ where
              \r\n"
         );
 
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(req.as_bytes()))
+        tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
             .await
-            .map_err(|_| WsError {
-                status_code: None,
-                message: "WS handshake write timeout".to_owned(),
-            })?
-            .map_err(|err| WsError {
-                status_code: None,
-                message: format!("WS handshake write failed: {err}"),
-            })?;
+            .map_err(|_| WsError::timeout("WS handshake write timeout"))?
+            .map_err(|err| WsError::io(format!("WS handshake write failed: {err}")))?;
 
         let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_line(&mut status_line))
+        tokio::time::timeout(timeout, reader.read_line(&mut status_line))
             .await
-            .map_err(|_| WsError {
-                status_code: None,
-                message: "WS handshake read timeout".to_owned(),
-            })?
-            .map_err(|err| WsError {
-                status_code: None,
-                message: format!("WS handshake read failed: {err}"),
-            })?;
+            .map_err(|_| WsError::timeout("WS handshake read timeout"))?
+            .map_err(|err| WsError::io(format!("WS handshake read failed: {err}")))?;
 
         let trimmed_status = status_line.trim();
         let status_code = trimmed_status
@@ -154,26 +408,20 @@ where
         // Drain headers cleanly until blank line (bounded line count).
         for _ in 0..MAX_HEADER_LINES {
             let mut line = String::new();
-            let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_line(&mut line))
+            let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
                 .await
-                .map_err(|_| WsError {
-                    status_code: None,
-                    message: "WS header read timeout".to_owned(),
-                })?
-                .map_err(|err| WsError {
-                    status_code: None,
-                    message: format!("WS header read failed: {err}"),
-                })?;
+                .map_err(|_| WsError::timeout("WS header read timeout"))?
+                .map_err(|err| WsError::io(format!("WS header read failed: {err}")))?;
             if n == 0 || line == "\r\n" || line == "\n" {
                 break;
             }
         }
 
         if status_code != 101 {
-            return Err(WsError {
-                status_code: Some(status_code),
-                message: format!("expected 101 Switching Protocols, got '{trimmed_status}'"),
-            });
+            return Err(WsError::http(
+                status_code,
+                format!("expected 101 Switching Protocols, got '{trimmed_status}'"),
+            ));
         }
 
         Ok(Self {
@@ -183,23 +431,43 @@ where
         })
     }
 
+    /// Splits this WebSocket client into independent read and write halves, preserving
+    /// any bytes already buffered in `BufReader` during the HTTP 101 handshake.
+    #[must_use]
+    pub fn into_split(self) -> (RawWsReader<S>, RawWsWriter<S>) {
+        let leftover = self.stream.buffer().to_vec();
+        let inner = self.stream.into_inner();
+        let (read_half, write_half) = tokio::io::split(inner);
+        let chained = Cursor::new(leftover).chain(read_half);
+        (
+            RawWsReader {
+                reader: BufReader::with_capacity(64 * 1024, chained),
+                closed: self.closed,
+                frag: self.frag,
+            },
+            RawWsWriter {
+                writer: write_half,
+                closed: self.closed,
+            },
+        )
+    }
+
     /// Sends one client-masked binary WebSocket frame.
     pub async fn send_binary(&mut self, payload: &[u8]) -> Result<(), WsError> {
         if self.closed {
-            return Err(WsError {
-                status_code: None,
-                message: "WebSocket is closed".to_owned(),
-            });
+            return Err(WsError::io("WebSocket is closed"));
         }
         let frame = encode_client_frame(OP_BINARY, payload);
         self.stream
             .get_mut()
             .write_all(&frame)
             .await
-            .map_err(|err| WsError {
-                status_code: None,
-                message: format!("WS send failed: {err}"),
-            })?;
+            .map_err(|err| WsError::io(format!("WS send failed: {err}")))?;
+        self.stream
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|err| WsError::io(format!("WS flush failed: {err}")))?;
         Ok(())
     }
 
@@ -235,13 +503,9 @@ where
                     }
                     self.frag.extend_from_slice(&payload);
                     if self.frag.len() > MAX_MESSAGE_LEN {
-                        return Err(WsError {
-                            status_code: None,
-                            message: format!(
-                                "WS fragmented message exceeded {} bytes",
-                                MAX_MESSAGE_LEN
-                            ),
-                        });
+                        return Err(WsError::io(format!(
+                            "WS fragmented message exceeded {MAX_MESSAGE_LEN} bytes"
+                        )));
                     }
                     if fin {
                         return Ok(Some(std::mem::take(&mut self.frag)));
@@ -264,90 +528,76 @@ where
     }
 
     async fn read_raw_frame(&mut self) -> Result<Option<(u8, bool, Vec<u8>)>, WsError> {
-        let mut hdr = [0u8; 2];
-        match self.stream.read_exact(&mut hdr).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => {
-                return Err(WsError {
-                    status_code: None,
-                    message: format!("WS frame header read failed: {err}"),
-                });
-            }
-        }
-
-        let fin = (hdr[0] & 0x80) != 0;
-        let opcode = hdr[0] & 0x0F;
-        let masked = (hdr[1] & 0x80) != 0;
-        let len_tag = hdr[1] & 0x7F;
-
-        let payload_len: usize = match len_tag {
-            0..=125 => usize::from(len_tag),
-            126 => {
-                let mut ext = [0u8; 2];
-                self.stream
-                    .read_exact(&mut ext)
-                    .await
-                    .map_err(|err| WsError {
-                        status_code: None,
-                        message: format!("WS extended 16-bit length read failed: {err}"),
-                    })?;
-                usize::from(u16::from_be_bytes(ext))
-            }
-            _ => {
-                let mut ext = [0u8; 8];
-                self.stream
-                    .read_exact(&mut ext)
-                    .await
-                    .map_err(|err| WsError {
-                        status_code: None,
-                        message: format!("WS extended 64-bit length read failed: {err}"),
-                    })?;
-                let raw = u64::from_be_bytes(ext);
-                usize::try_from(raw).map_err(|_| WsError {
-                    status_code: None,
-                    message: "WS 64-bit length overflow".to_owned(),
-                })?
-            }
-        };
-
-        if payload_len > MAX_MESSAGE_LEN {
-            return Err(WsError {
-                status_code: None,
-                message: format!("WS frame too large: {payload_len} bytes"),
-            });
-        }
-
-        let mask_key = if masked {
-            let mut key = [0u8; 4];
-            self.stream
-                .read_exact(&mut key)
-                .await
-                .map_err(|err| WsError {
-                    status_code: None,
-                    message: format!("WS mask key read failed: {err}"),
-                })?;
-            Some(key)
-        } else {
-            None
-        };
-
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            self.stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|err| WsError {
-                    status_code: None,
-                    message: format!("WS payload read failed: {err}"),
-                })?;
-        }
-        if let Some(key) = mask_key {
-            apply_mask(&mut payload, key);
-        }
-
-        Ok(Some((opcode, fin, payload)))
+        read_raw_frame_from(&mut self.stream).await
     }
+}
+
+async fn read_raw_frame_from<R>(reader: &mut R) -> Result<Option<(u8, bool, Vec<u8>)>, WsError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr = [0u8; 2];
+    match reader.read_exact(&mut hdr).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => {
+            return Err(WsError::io(format!("WS frame header read failed: {err}")));
+        }
+    }
+
+    let fin = (hdr[0] & 0x80) != 0;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_tag = hdr[1] & 0x7F;
+
+    let payload_len: usize = match len_tag {
+        0..=125 => usize::from(len_tag),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await.map_err(|err| {
+                WsError::io(format!("WS extended 16-bit length read failed: {err}"))
+            })?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await.map_err(|err| {
+                WsError::io(format!("WS extended 64-bit length read failed: {err}"))
+            })?;
+            let raw = u64::from_be_bytes(ext);
+            usize::try_from(raw).map_err(|_| WsError::io("WS 64-bit length overflow"))?
+        }
+    };
+
+    if payload_len > MAX_MESSAGE_LEN {
+        return Err(WsError::io(format!(
+            "WS frame too large: {payload_len} bytes"
+        )));
+    }
+
+    let mask_key = if masked {
+        let mut key = [0u8; 4];
+        reader
+            .read_exact(&mut key)
+            .await
+            .map_err(|err| WsError::io(format!("WS mask key read failed: {err}")))?;
+        Some(key)
+    } else {
+        None
+    };
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader
+            .read_exact(&mut payload)
+            .await
+            .map_err(|err| WsError::io(format!("WS payload read failed: {err}")))?;
+    }
+    if let Some(key) = mask_key {
+        apply_mask(&mut payload, key);
+    }
+
+    Ok(Some((opcode, fin, payload)))
 }
 
 /// Encodes one RFC 6455 masked client frame.
@@ -444,5 +694,179 @@ mod tests {
         assert_eq!(got.ok().flatten().as_deref(), Some(&b"dc-reply-frame"[..]));
         ws.close().await;
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ws_plain_connect_roundtrip_over_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else {
+            return;
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        assert!(port > 0);
+
+        let server = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut reader = BufReader::new(sock);
+            let mut host_seen = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("host: kws2.example.co.uk")
+                {
+                    host_seen = true;
+                }
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            assert!(host_seen);
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: binary\r\n\r\n";
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+
+            let mut hdr = [0u8; 2];
+            if reader.read_exact(&mut hdr).await.is_ok() {
+                let len = usize::from(hdr[1] & 0x7F);
+                let mut mask = [0u8; 4];
+                let _ = reader.read_exact(&mut mask).await;
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body).await;
+                apply_mask(&mut body, mask);
+                let reply = encode_frame_with_mask(OP_BINARY, &body, None);
+                let _ = reader.get_mut().write_all(&reply).await;
+            }
+        });
+
+        let ws = RawWsClient::connect_plain_timeout(
+            "127.0.0.1",
+            port,
+            "kws2.example.co.uk",
+            "/apiws",
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(ws.is_ok());
+        if let Ok(client) = ws {
+            let mut stream = WsStream::Plain(client);
+            assert!(stream.send_binary(b"cf-plain-ping").await.is_ok());
+            let echoed = stream.recv_binary().await;
+            assert_eq!(
+                echoed.ok().flatten().as_deref(),
+                Some(&b"cf-plain-ping"[..])
+            );
+            stream.close().await;
+        }
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn full_duplex_split_handles_concurrent_large_media_and_uploads_without_corruption() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else {
+            return;
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+
+        const CHUNK_COUNT: usize = 64;
+        const CHUNK_SIZE: usize = 16 * 1024;
+
+        let server = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut reader = BufReader::new(sock);
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: binary\r\n\r\n";
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+
+            let inner = reader.into_inner();
+            let (mut srv_r, mut srv_w) = tokio::io::split(inner);
+
+            // Blast 64 large 16 KiB binary frames (1 MiB total) to the client simultaneously
+            // while receiving 64 upload frames from the client.
+            let send_task = tokio::spawn(async move {
+                for i in 0..CHUNK_COUNT {
+                    let payload = vec![u8::try_from(i & 0xFF).unwrap_or(0); CHUNK_SIZE];
+                    let frame = encode_frame_with_mask(OP_BINARY, &payload, None);
+                    // Drip-feed header and body separately to maximize mid-frame concurrency.
+                    let _ = srv_w.write_all(&frame[..4]).await;
+                    tokio::task::yield_now().await;
+                    let _ = srv_w.write_all(&frame[4..]).await;
+                }
+                let close = encode_frame_with_mask(OP_CLOSE, &[], None);
+                let _ = srv_w.write_all(&close).await;
+            });
+
+            let recv_task = tokio::spawn(async move {
+                let mut received = 0usize;
+                let mut buf_r = BufReader::new(&mut srv_r);
+                while let Ok(Some((op, _fin, body))) = read_raw_frame_from(&mut buf_r).await {
+                    if op == OP_BINARY {
+                        assert_eq!(body.len(), 64);
+                        received += 1;
+                    } else if op == OP_CLOSE {
+                        break;
+                    }
+                }
+                received
+            });
+
+            let _ = send_task.await;
+            let got_uploads = recv_task.await.unwrap_or(0);
+            assert_eq!(got_uploads, CHUNK_COUNT);
+        });
+
+        let ws = RawWsClient::connect_plain_timeout(
+            "127.0.0.1",
+            port,
+            "kws2.example.co.uk",
+            "/apiws",
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(ws.is_ok());
+        let Ok(client) = ws else {
+            return;
+        };
+        let (mut ws_reader, ws_writer) = WsStream::Plain(client).into_split();
+
+        let writer_up = ws_writer.clone();
+        let up_task = tokio::spawn(async move {
+            for i in 0..CHUNK_COUNT {
+                let msg = vec![u8::try_from((i + 1) & 0xFF).unwrap_or(1); 64];
+                assert!(writer_up.send_binary(&msg).await.is_ok());
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let writer_down = ws_writer.clone();
+        let down_task = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Ok(Some(data)) = ws_reader.recv_binary(&writer_down).await {
+                assert_eq!(data.len(), CHUNK_SIZE);
+                let expected_byte = u8::try_from(count & 0xFF).unwrap_or(0);
+                assert!(data.iter().all(|b| *b == expected_byte));
+                count += 1;
+            }
+            count
+        });
+
+        let _ = up_task.await;
+        let downloaded = down_task.await.unwrap_or(0);
+        assert_eq!(downloaded, CHUNK_COUNT);
+        ws_writer.close_with_code(&[]).await;
+        let _ = server.await;
     }
 }
