@@ -18,6 +18,15 @@ pub const PINNED_WINDIVERT_DLL_SHA256: &str =
 pub const PINNED_WINDIVERT_SYS_SHA256: &str =
     "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
 
+/// Computes WinDivert 2.2 `WINDIVERT_ADDRESS` byte 10 flags for a modified/injected packet:
+/// clears `Impostor` (`0x08`) so WinDivert does not decrement our exact IP TTL (matching
+/// `bol-van/zapret2` `rawsend`), while setting `IPChecksum | TCPChecksum | UDPChecksum` (`0xE0`)
+/// so Windows NIC checksum offload never overwrites our computed or intentionally corrupted checksums.
+#[must_use]
+pub const fn apply_modified_addr_flags(byte10: u8) -> u8 {
+    (byte10 & !0x08) | 0x20 | 0x40 | 0x80
+}
+
 /// Returns `true` if `hex` matches a pinned verified `WinDivert.dll` v2.2.2 SHA256 digest.
 #[must_use]
 pub fn is_verified_windivert_dll_sha256(hex: &str) -> bool {
@@ -362,15 +371,12 @@ mod win_impl {
                 return Ok(());
             }
             let mut send_len: u32 = 0;
-            if modified {
+            let ok = if modified {
                 let mut send_addr = addr.raw.clone();
-                // WinDivert 2.2 WINDIVERT_ADDRESS byte 10 bitfield:
-                // bit 3 (0x08) = Impostor, bit 5 (0x20) = IPChecksum,
-                // bit 6 (0x40) = TCPChecksum, bit 7 (0x80) = UDPChecksum.
-                send_addr[10] |= 0x08 | 0x20 | 0x40 | 0x80;
+                send_addr[10] = super::apply_modified_addr_flags(send_addr[10]);
                 // SAFETY: `packet` and `send_addr` are valid readable buffers.
                 #[allow(unsafe_code)]
-                let _ = unsafe {
+                unsafe {
                     (self.shared.api.send)(
                         self.shared.handle,
                         packet.as_ptr().cast::<c_void>(),
@@ -378,12 +384,12 @@ mod win_impl {
                         &mut send_len,
                         send_addr.as_ptr(),
                     )
-                };
+                }
             } else {
                 // Zero-allocation fast path for passthrough packets.
                 // SAFETY: `packet` and `addr.raw` are valid readable buffers.
                 #[allow(unsafe_code)]
-                let _ = unsafe {
+                unsafe {
                     (self.shared.api.send)(
                         self.shared.handle,
                         packet.as_ptr().cast::<c_void>(),
@@ -391,7 +397,16 @@ mod win_impl {
                         &mut send_len,
                         addr.raw.as_ptr(),
                     )
-                };
+                }
+            };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads thread-local last error with no preconditions.
+                #[allow(unsafe_code)]
+                let code = unsafe { GetLastError() };
+                return Err(NexusError::Internal(format!(
+                    "WinDivertSend failed with Win32 error {code} (len={}, modified={modified})",
+                    packet.len()
+                )));
             }
             Ok(())
         }
@@ -459,5 +474,18 @@ mod tests {
         let res = verify_windivert_dir(&tmp);
         assert!(matches!(res, Err(NexusError::Validation { .. })));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn modified_addr_flags_clears_impostor_and_sets_checksums_preserving_outbound_and_ipv6() {
+        // Outbound IPv4 with Impostor accidentally set (0x02 | 0x08 = 0x0A)
+        let v4 = apply_modified_addr_flags(0x02 | 0x08);
+        assert_eq!(v4 & 0x08, 0, "Impostor bit must be cleared");
+        assert_eq!(v4 & 0x02, 0x02, "Outbound bit must be preserved");
+        assert_eq!(v4 & 0xE0, 0xE0, "IP/TCP/UDP checksum flags must be set");
+
+        // Outbound IPv6 (0x02 | 0x10 = 0x12)
+        let v6 = apply_modified_addr_flags(0x02 | 0x10);
+        assert_eq!(v6, 0xF2);
     }
 }

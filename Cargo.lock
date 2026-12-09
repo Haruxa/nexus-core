@@ -1008,6 +1008,7 @@ dependencies = [
 name = "nexus-engine"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "aes",
  "async-trait",
  "nexus-backend",
  "nexus-config",
@@ -1015,6 +1016,7 @@ dependencies = [
  "nexus-types",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

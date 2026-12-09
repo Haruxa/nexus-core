@@ -28,7 +28,11 @@ pub struct FlowKey {
 #[derive(Debug, Clone)]
 pub struct FlowState {
     pub last_seen: Instant,
+    pub last_voice_desync: Option<Instant>,
     pub data_packets_seen: u32,
+    /// Remaining bytes of a multi-segment TLS ClientHello (e.g. Chrome ML-KEM > 1460 B)
+    /// that must still be split so SNI in TCP packet #2 does not leak unsplit to DPI.
+    pub remaining_tls_hello_bytes: usize,
     pub desynced: bool,
     pub cached_action: Option<RuleAction>,
     pub cached_sni: Option<String>,
@@ -77,7 +81,9 @@ impl Conntrack {
         }
         let entry = self.flows.entry(key).or_insert_with(|| FlowState {
             last_seen: now,
+            last_voice_desync: None,
             data_packets_seen: 0,
+            remaining_tls_hello_bytes: 0,
             desynced: false,
             cached_action: None,
             cached_sni: None,
@@ -95,6 +101,12 @@ impl Conntrack {
     /// Clears all tracked flows (e.g. on engine stop).
     pub fn clear(&mut self) {
         self.flows.clear();
+    }
+
+    /// Resets UDP flow counters so an atomic strategy hot-reload immediately re-primes active
+    /// Discord Voice / WebRTC UDP 5-tuples without disturbing established TCP connections.
+    pub fn reset_udp_flows(&mut self) {
+        self.flows.retain(|k, _| k.proto != TransportProto::Udp);
     }
 
     fn evict(&mut self, now: Instant) {

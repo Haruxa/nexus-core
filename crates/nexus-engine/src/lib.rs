@@ -14,6 +14,7 @@ pub mod desync;
 pub mod inspect;
 pub mod packet;
 pub mod pipeline;
+pub mod quic;
 
 pub use adapter::{
     CaptureSession, CapturedPacket, DEFAULT_CAPTURE_FILTER, NexusEngineAdapter, PacketAddress,
@@ -21,11 +22,12 @@ pub use adapter::{
 };
 pub use conntrack::{Conntrack, FLOW_IDLE_TTL, FlowKey, FlowState, MAX_TRACKED_FLOWS};
 pub use desync::{
-    DesyncOutput, DesyncStrategy, FoolingMode, NativeQuicMethod, NativeTlsMethod, apply_desync,
+    DesyncOutput, DesyncStrategy, FoolingMode, NativeQuicMethod, NativeTlsMethod,
+    NativeVoiceMethod, apply_desync,
 };
 pub use inspect::{
-    HttpHostInfo, L7Inspect, QuicInitialInfo, TlsHelloInfo, build_quic_initial_payload,
-    build_tls_client_hello, inspect_tcp_payload, inspect_udp_payload,
+    HttpHostInfo, L7Inspect, QuicInitialInfo, TlsHelloInfo, build_dtls_client_hello_payload,
+    build_quic_initial_payload, build_tls_client_hello, inspect_tcp_payload, inspect_udp_payload,
 };
 pub use packet::{
     IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TransportProto, build_ipv4_tcp_packet,
@@ -35,4 +37,10 @@ pub use packet::{
 pub use pipeline::{
     EnginePolicy, EngineStats, EngineStatsSnapshot, NoopProcessResolver, PacketPipeline,
     PacketVerdict, ProcessResolver,
+};
+pub use quic::{
+    QuicInitialKeys, build_valid_quic_initial, cached_quic_4pda_1250, cached_quic_5ka_1250,
+    cached_quic_for_sni, cached_quic_google_1200, cached_quic_google_1280, cached_quic_grease_1200,
+    cached_quic_rutube_1357, cached_quic_steam_1200, cached_quic_vkplay_1250,
+    decrypt_quic_v1_initial, derive_client_initial_keys,
 };

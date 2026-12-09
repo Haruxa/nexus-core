@@ -1603,7 +1603,55 @@ struct EngineStrategyUpdateRequest {
     #[serde(default)]
     preset: Option<String>,
     #[serde(default)]
+    fake_sni: Option<String>,
+    #[serde(default)]
     strategy: Option<DesyncStrategy>,
+}
+
+fn validate_masquerade_sni(raw: &str) -> Result<String, NexusError> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host_only = trimmed
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_only.len() < 3 || host_only.len() > 128 || !host_only.contains('.') {
+        return Err(NexusError::validation(
+            "fake_sni must be a valid domain name (e.g. vkplay.ru)",
+        ));
+    }
+    if host_only.starts_with('.')
+        || host_only.starts_with('-')
+        || host_only.ends_with('-')
+        || host_only.contains("..")
+    {
+        return Err(NexusError::validation(
+            "fake_sni contains invalid leading/trailing punctuation or empty labels",
+        ));
+    }
+    if !host_only
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return Err(NexusError::validation(
+            "fake_sni may only contain ASCII letters, digits, hyphens, and dots",
+        ));
+    }
+    for label in host_only.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') || label.len() > 63 {
+            return Err(NexusError::validation(
+                "fake_sni contains an invalid DNS label",
+            ));
+        }
+    }
+    Ok(host_only)
 }
 
 async fn post_engine_strategy(
@@ -1616,7 +1664,7 @@ async fn post_engine_strategy(
         return error_response(&err, req_id);
     }
 
-    let next = if let Some(strat) = body.strategy {
+    let mut next = if let Some(mut strat) = body.strategy {
         if strat.name.trim().is_empty() {
             return error_response(
                 &NexusError::validation("strategy.name must not be empty"),
@@ -1641,23 +1689,45 @@ async fn post_engine_strategy(
                 req_id,
             );
         }
+        match validate_masquerade_sni(&strat.fake_sni) {
+            Ok(sni) => strat.fake_sni = sni,
+            Err(err) => return error_response(&err, req_id),
+        }
         strat
     } else if let Some(preset) = body.preset.as_deref() {
-        DesyncStrategy::preset(preset.trim())
+        let mut p = DesyncStrategy::preset(preset.trim());
+        // Preserve the user's currently active masquerade SNI across preset switches unless explicitly overridden.
+        let current_sni = state.native_engine.current_strategy().fake_sni;
+        if let Ok(valid_current) = validate_masquerade_sni(&current_sni) {
+            p.fake_sni = valid_current;
+        }
+        p
+    } else if body.fake_sni.is_some() {
+        state.native_engine.current_strategy()
     } else {
         return error_response(
-            &NexusError::validation("provide either 'preset' or 'strategy'"),
+            &NexusError::validation("provide 'preset', 'fake_sni', or 'strategy'"),
             req_id,
         );
     };
 
+    if let Some(ref raw_sni) = body.fake_sni {
+        match validate_masquerade_sni(raw_sni) {
+            Ok(sni) => next.fake_sni = sni,
+            Err(err) => return error_response(&err, req_id),
+        }
+    }
+
     let name = next.name.clone();
+    let sni = next.fake_sni.clone();
     state.native_engine.set_strategy(next);
     state
         .push_log(
             "INFO",
             "engine",
-            format!("Нативный Rust-движок: стратегия '{name}' применена атомарно (hot-reload)"),
+            format!(
+                "Нативный Rust-движок: стратегия '{name}' (маска {sni}) применена атомарно (hot-reload)"
+            ),
         )
         .await;
     Json(build_engine_status_json(&state)).into_response()
@@ -2524,7 +2594,56 @@ mod tests {
         };
         assert_eq!(
             eng_upd_json["strategy"]["tls_method"],
-            json!("host_fake_split")
+            json!("fake_seq_multisplit")
         );
+        assert_eq!(eng_upd_json["strategy"]["preset_id"], json!("vkplay_mask"));
+
+        // Hot-reload custom masquerade SNI and verify preservation across preset switches + validation
+        let mask_update = match client
+            .post(format!("{base}/v1/engine/strategy"))
+            .header("Authorization", &auth)
+            .json(&json!({ "fake_sni": "https://MAX.RU/game" }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("mask update failed: {e}"),
+        };
+        assert_eq!(mask_update.status(), StatusCode::OK);
+        let mask_json: serde_json::Value = match mask_update.json().await {
+            Ok(v) => v,
+            Err(e) => panic!("mask json failed: {e}"),
+        };
+        assert_eq!(mask_json["strategy"]["fake_sni"], json!("max.ru"));
+
+        let preset_keep_mask = match client
+            .post(format!("{base}/v1/engine/strategy"))
+            .header("Authorization", &auth)
+            .json(&json!({ "preset": "ttl_bypass" }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("preset keep mask failed: {e}"),
+        };
+        assert_eq!(preset_keep_mask.status(), StatusCode::OK);
+        let keep_json: serde_json::Value = match preset_keep_mask.json().await {
+            Ok(v) => v,
+            Err(e) => panic!("keep json failed: {e}"),
+        };
+        assert_eq!(keep_json["strategy"]["preset_id"], json!("ttl_bypass"));
+        assert_eq!(keep_json["strategy"]["fake_sni"], json!("max.ru"));
+
+        let bad_mask = match client
+            .post(format!("{base}/v1/engine/strategy"))
+            .header("Authorization", &auth)
+            .json(&json!({ "fake_sni": "not a valid domain!!" }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("bad mask failed: {e}"),
+        };
+        assert_eq!(bad_mask.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

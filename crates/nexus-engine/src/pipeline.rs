@@ -4,16 +4,25 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nexus_config::{RuleAction, RulesConfig};
 use nexus_policy::{FlowInput, RuleEngine};
 use serde::{Deserialize, Serialize};
 
 use crate::conntrack::{Conntrack, FlowKey};
-use crate::desync::{DesyncOutput, DesyncStrategy, apply_desync};
+use crate::desync::{
+    DesyncOutput, DesyncStrategy, NativeVoiceMethod, apply_desync, apply_tcp_continuation_split,
+    apply_voice_udp_desync,
+};
 use crate::inspect::{L7Inspect, inspect_tcp_payload, inspect_udp_payload};
 use crate::packet::{TransportProto, parse_packet, tcp_flags};
+
+const VOICE_KEEPALIVE_COOLDOWN: Duration = Duration::from_secs(3);
+
+const fn is_discord_voice_port(dst_port: u16) -> bool {
+    dst_port == 3478 || (dst_port >= 19294 && dst_port <= 19344) || dst_port >= 50000
+}
 
 /// Platform-injectable process resolver mapping an outbound local socket to its executable basename
 /// (e.g. `discord.exe`, `java.exe`).
@@ -52,8 +61,10 @@ pub struct EngineStats {
     pub packets_emitted: AtomicU64,
     pub tls_handshakes: AtomicU64,
     pub quic_initials: AtomicU64,
+    pub voice_handshakes: AtomicU64,
     pub http_requests: AtomicU64,
     pub app_rule_hits: AtomicU64,
+    pub send_errors: AtomicU64,
 }
 
 /// Serializable point-in-time snapshot of live engine statistics.
@@ -66,8 +77,11 @@ pub struct EngineStatsSnapshot {
     pub packets_emitted: u64,
     pub tls_handshakes: u64,
     pub quic_initials: u64,
+    pub voice_handshakes: u64,
     pub http_requests: u64,
     pub app_rule_hits: u64,
+    #[serde(default)]
+    pub send_errors: u64,
     pub active_flows: usize,
 }
 
@@ -82,8 +96,10 @@ impl EngineStats {
             packets_emitted: self.packets_emitted.load(Ordering::Relaxed),
             tls_handshakes: self.tls_handshakes.load(Ordering::Relaxed),
             quic_initials: self.quic_initials.load(Ordering::Relaxed),
+            voice_handshakes: self.voice_handshakes.load(Ordering::Relaxed),
             http_requests: self.http_requests.load(Ordering::Relaxed),
             app_rule_hits: self.app_rule_hits.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
             active_flows,
         }
     }
@@ -196,6 +212,19 @@ impl PacketPipeline {
         }
     }
 
+    /// Resets tracked UDP voice flows so an atomic strategy hot-reload immediately re-primes
+    /// active Discord Voice calls without disturbing established TCP streams.
+    pub fn reset_udp_flows(&self) {
+        if let Ok(mut ct) = self.conntrack.lock() {
+            ct.reset_udp_flows();
+        }
+    }
+
+    /// Increments the transport packet-injection error counter.
+    pub fn record_send_error(&self) {
+        self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Processes a single outbound raw IP packet and decides whether to forward, drop, or desync.
     #[must_use]
     pub fn process_outbound(&self, raw: &[u8]) -> PacketVerdict {
@@ -236,7 +265,7 @@ impl PacketPipeline {
 
         // Fast-path: already-desynced established streams skip L7 inspection, rule evaluation,
         // and Windows process-table lookups completely (huge speedup on web & video loading).
-        {
+        let (data_packets_seen, last_voice_desync, remaining_tls_hello_bytes, cached_action) = {
             let Ok(mut ct) = self.conntrack.lock() else {
                 self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
                 return PacketVerdict::ForwardOriginal;
@@ -255,12 +284,53 @@ impl PacketPipeline {
                     parsed.src_port,
                 );
             }
+            (
+                st.data_packets_seen,
+                st.last_voice_desync,
+                st.remaining_tls_hello_bytes,
+                st.cached_action,
+            )
+        };
+
+        // Handle continuation TCP packets of multi-segment TLS 1.3 ClientHellos (e.g. Chrome/Edge
+        // post-quantum `X25519MLKEM768` > 1460B where SNI lands in TCP packet #2).
+        if parsed.proto == TransportProto::Tcp && remaining_tls_hello_bytes > 0 {
+            if cached_action == Some(RuleAction::Block) {
+                self.stats.packets_blocked.fetch_add(1, Ordering::Relaxed);
+                return PacketVerdict::Drop;
+            }
+            let next_remaining = remaining_tls_hello_bytes.saturating_sub(payload.len());
+            if let Ok(mut ct) = self.conntrack.lock() {
+                let st = ct.touch(key, now);
+                st.remaining_tls_hello_bytes = next_remaining;
+                if next_remaining == 0 {
+                    st.desynced = true;
+                }
+            }
+            return match apply_tcp_continuation_split(raw, &parsed, payload) {
+                DesyncOutput::Emit(packets) => {
+                    self.stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .packets_emitted
+                        .fetch_add(u64::try_from(packets.len()).unwrap_or(0), Ordering::Relaxed);
+                    PacketVerdict::Inject(packets)
+                }
+                DesyncOutput::Drop => PacketVerdict::Drop,
+                DesyncOutput::PassThrough => {
+                    self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
+                    PacketVerdict::ForwardOriginal
+                }
+            };
         }
 
         // Inspect L7 protocol only on initial/undesynced payload packets.
         let l7 = match parsed.proto {
             TransportProto::Tcp => inspect_tcp_payload(payload),
             TransportProto::Udp => inspect_udp_payload(payload),
+        };
+        let tls_remaining_after_first = match &l7 {
+            L7Inspect::TlsClientHello(tls) => tls.record_total_len.saturating_sub(payload.len()),
+            _ => 0,
         };
         let extracted_domain: Option<String> = match &l7 {
             L7Inspect::TlsClientHello(tls) => {
@@ -273,6 +343,10 @@ impl PacketPipeline {
             }
             L7Inspect::QuicInitial(_) => {
                 self.stats.quic_initials.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            L7Inspect::DiscordIpDiscovery | L7Inspect::StunBinding | L7Inspect::DtlsClientHello => {
+                self.stats.voice_handshakes.fetch_add(1, Ordering::Relaxed);
                 None
             }
             L7Inspect::Unknown => None,
@@ -326,6 +400,19 @@ impl PacketPipeline {
             self.stats.app_rule_hits.fetch_add(1, Ordering::Relaxed);
         }
 
+        let is_voice_l7 = matches!(
+            l7,
+            L7Inspect::DiscordIpDiscovery | L7Inspect::StunBinding | L7Inspect::DtlsClientHello
+        );
+        // Flowseal `GameFilter UDP --out-range=-n2 --payload=all` equivalent: prime TSPU on the
+        // first 2 outbound packets of any new Discord Voice UDP 5-tuple (or right after hot-reload).
+        let is_voice_initial_raw = parsed.proto == TransportProto::Udp
+            && matches!(l7, L7Inspect::Unknown)
+            && is_discord_voice_port(parsed.dst_port)
+            && data_packets_seen <= 2
+            && policy.strategy.discord_voice_desync
+            && policy.strategy.voice_method != NativeVoiceMethod::Disabled;
+
         let should_block = action == RuleAction::Block;
         let should_desync = if should_block {
             false
@@ -335,7 +422,8 @@ impl PacketPipeline {
         } else {
             // Default fallback: either `rules.default == Zapret2` or `desync_unmatched_handshakes`
             action == RuleAction::Zapret2
-                || (policy.desync_unmatched_handshakes && !matches!(l7, L7Inspect::Unknown))
+                || (policy.desync_unmatched_handshakes
+                    && (!matches!(l7, L7Inspect::Unknown) || is_voice_initial_raw))
         };
 
         if let Ok(mut ct) = self.conntrack.lock() {
@@ -348,12 +436,29 @@ impl PacketPipeline {
             return PacketVerdict::Drop;
         }
 
-        if !should_desync || matches!(l7, L7Inspect::Unknown) {
+        if !should_desync || (matches!(l7, L7Inspect::Unknown) && !is_voice_initial_raw) {
             self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
             return PacketVerdict::ForwardOriginal;
         }
 
-        match apply_desync(raw, &parsed, &policy.strategy) {
+        // Rate-limit repeated STUN keepalive decoy bursts after initial handshake packets so long
+        // Discord calls stay primed on TSPU without spamming the voice server.
+        if is_voice_l7
+            && data_packets_seen > 6
+            && let Some(prev) = last_voice_desync
+            && now.saturating_duration_since(prev) < VOICE_KEEPALIVE_COOLDOWN
+        {
+            self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
+            return PacketVerdict::ForwardOriginal;
+        }
+
+        let desync_out = if is_voice_initial_raw {
+            apply_voice_udp_desync(raw, &parsed, payload, &policy.strategy)
+        } else {
+            apply_desync(raw, &parsed, &policy.strategy)
+        };
+
+        match desync_out {
             DesyncOutput::PassThrough => {
                 self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
                 PacketVerdict::ForwardOriginal
@@ -365,7 +470,20 @@ impl PacketPipeline {
             DesyncOutput::Emit(packets) => {
                 if let Ok(mut ct) = self.conntrack.lock() {
                     let st = ct.touch(key, now);
-                    st.desynced = true;
+                    // On TCP, mark established immediately after ClientHello desync.
+                    // On UDP, record last voice decoy time so STUN/DTLS keepalives refresh cleanly
+                    // without locking out the 5-tuple while SRTP audio fast-rejects in <5ns.
+                    if parsed.proto == TransportProto::Tcp {
+                        if tls_remaining_after_first > 0 {
+                            st.remaining_tls_hello_bytes = tls_remaining_after_first;
+                            st.desynced = false;
+                        } else {
+                            st.remaining_tls_hello_bytes = 0;
+                            st.desynced = true;
+                        }
+                    } else if is_voice_l7 || is_voice_initial_raw {
+                        st.last_voice_desync = Some(now);
+                    }
                 }
                 self.stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
                 self.stats
@@ -560,5 +678,128 @@ mod tests {
             pipe.process_outbound(&pkt2),
             PacketVerdict::Inject(_)
         ));
+    }
+
+    #[test]
+    fn discord_voice_ip_discovery_and_stun_desync_while_srtp_passes_through() {
+        use crate::inspect::{build_discord_ip_discovery_payload, build_stun_binding_payload};
+        use crate::packet::build_ipv4_udp_packet;
+
+        let pipe = PacketPipeline::new(EnginePolicy::default(), Arc::new(NoopProcessResolver));
+        let src = Ipv4Addr::new(192, 168, 1, 10);
+        let dst = Ipv4Addr::new(66, 22, 196, 42);
+
+        // Packet 1: Discord IP Discovery -> Inject decoys + real
+        let disc = build_ipv4_udp_packet(
+            src,
+            dst,
+            54000,
+            50015,
+            64,
+            &build_discord_ip_discovery_payload(1),
+        );
+        assert!(matches!(
+            pipe.process_outbound(&disc),
+            PacketVerdict::Inject(_)
+        ));
+
+        // Packet 2 on SAME 5-tuple: STUN Binding Request -> must ALSO desync (not skipped!)
+        let stun = build_ipv4_udp_packet(src, dst, 54000, 50015, 64, &build_stun_binding_payload());
+        assert!(matches!(
+            pipe.process_outbound(&stun),
+            PacketVerdict::Inject(_)
+        ));
+
+        // Packet 3 on SAME 5-tuple: SRTP voice audio -> ForwardOriginal (zero jitter)
+        let srtp = build_ipv4_udp_packet(src, dst, 54000, 50015, 64, &[0x80u8; 96]);
+        assert_eq!(pipe.process_outbound(&srtp), PacketVerdict::ForwardOriginal);
+
+        assert_eq!(pipe.stats_snapshot().voice_handshakes, 2);
+        assert_eq!(pipe.stats_snapshot().packets_desynced, 2);
+
+        // Fresh UDP voice 5-tuple starting immediately with raw SRTP primes packets 1..=2,
+        // then passes packet 3+ straight through with zero overhead; reset_udp_flows() re-primes immediately.
+        let srtp_new = build_ipv4_udp_packet(src, dst, 54099, 50020, 64, &[0x80u8; 96]);
+        assert!(matches!(
+            pipe.process_outbound(&srtp_new),
+            PacketVerdict::Inject(_)
+        ));
+        assert!(matches!(
+            pipe.process_outbound(&srtp_new),
+            PacketVerdict::Inject(_)
+        ));
+        assert_eq!(
+            pipe.process_outbound(&srtp_new),
+            PacketVerdict::ForwardOriginal
+        );
+        pipe.reset_udp_flows();
+        assert!(matches!(
+            pipe.process_outbound(&srtp_new),
+            PacketVerdict::Inject(_)
+        ));
+    }
+
+    #[test]
+    fn multi_segment_browser_tls_client_hello_splits_both_tcp_packets() {
+        let pipe = PacketPipeline::new(EnginePolicy::default(), Arc::new(NoopProcessResolver));
+        let src = Ipv4Addr::new(192, 168, 1, 10);
+        let dst = Ipv4Addr::new(162, 159, 135, 232);
+
+        // Simulate a 1700-byte Chrome ML-KEM TLS 1.3 ClientHello split across 2 TCP packets (1460 + 240)
+        let mut full = build_tls_client_hello("discord.com");
+        let extra = 1700usize.saturating_sub(full.len());
+        let orig_rec_len = u16::from_be_bytes([full[3], full[4]]) as usize;
+        let new_rec_len = u16::try_from(orig_rec_len + extra).unwrap_or(u16::MAX);
+        full[3..5].copy_from_slice(&new_rec_len.to_be_bytes());
+        full.resize(1700, 0x42);
+
+        let pkt1 = build_ipv4_tcp_packet(
+            src,
+            dst,
+            55100,
+            443,
+            1000,
+            1,
+            tcp_flags::ACK,
+            64,
+            &full[..1460],
+        );
+        let pkt2 = build_ipv4_tcp_packet(
+            src,
+            dst,
+            55100,
+            443,
+            1000 + 1460,
+            1,
+            tcp_flags::PSH | tcp_flags::ACK,
+            64,
+            &full[1460..],
+        );
+        let pkt3_app = build_ipv4_tcp_packet(
+            src,
+            dst,
+            55100,
+            443,
+            1000 + 1700,
+            1,
+            tcp_flags::PSH | tcp_flags::ACK,
+            64,
+            &[0x17, 0x03, 0x03, 0x00, 0x10, 0xAA, 0xBB, 0xCC],
+        );
+
+        assert!(matches!(
+            pipe.process_outbound(&pkt1),
+            PacketVerdict::Inject(_)
+        ));
+        // Packet 2 (continuation containing SNI in Chrome ML-KEM) MUST also be split!
+        match pipe.process_outbound(&pkt2) {
+            PacketVerdict::Inject(segs) => assert!(segs.len() >= 3),
+            other => panic!("expected continuation split for pkt2, got {other:?}"),
+        }
+        // Packet 3 (post-handshake application data) MUST fast-path unchanged!
+        assert_eq!(
+            pipe.process_outbound(&pkt3_app),
+            PacketVerdict::ForwardOriginal
+        );
     }
 }

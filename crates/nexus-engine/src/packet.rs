@@ -435,6 +435,10 @@ pub fn rebuild_udp_datagram(
         out[2..4].copy_from_slice(&len_u16.to_be_bytes());
         let old_id = u16::from_be_bytes([out[4], out[5]]);
         out[4..6].copy_from_slice(&old_id.wrapping_add(ip_id_delta).to_be_bytes());
+        // Clear IPv4 DF flag on oversized (>=1000B) UDP decoys so PPPoE/low-MTU hops never drop them.
+        if new_payload.len() >= 1000 {
+            out[6] &= !0x40;
+        }
         if let Some(ttl) = ttl_override {
             out[8] = ttl;
         }

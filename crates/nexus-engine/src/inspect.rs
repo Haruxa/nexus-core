@@ -1,4 +1,5 @@
-//! Zero-`unsafe` L7 payload inspectors: TLS ClientHello (SNI), HTTP/1.x Host, and QUIC Initial.
+//! Zero-`unsafe` L7 payload inspectors: TLS ClientHello (SNI), HTTP/1.x Host, QUIC Initial,
+//! Discord Voice IP Discovery, RFC 5389 STUN Binding Requests, and RFC 6347 DTLS ClientHello.
 
 /// Detected L7 handshake metadata extracted from an outbound packet payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,6 +7,9 @@ pub enum L7Inspect {
     TlsClientHello(TlsHelloInfo),
     HttpRequest(HttpHostInfo),
     QuicInitial(QuicInitialInfo),
+    DiscordIpDiscovery,
+    StunBinding,
+    DtlsClientHello,
     Unknown,
 }
 
@@ -19,6 +23,9 @@ pub struct TlsHelloInfo {
     pub sni_len: Option<usize>,
     /// Byte offset right in the middle of the second-level domain (e.g. `you|tube.com`).
     pub midsld_offset: Option<usize>,
+    /// Total TLS record byte length (`5 + record_len`), used to detect multi-segment ClientHellos
+    /// (e.g. Chrome/Edge TLS 1.3 `X25519MLKEM768` post-quantum handshakes spanning 2 TCP packets).
+    pub record_total_len: usize,
 }
 
 /// Extracted HTTP/1.x Host header and byte offsets within the TCP payload.
@@ -50,13 +57,70 @@ pub fn inspect_tcp_payload(payload: &[u8]) -> L7Inspect {
     L7Inspect::Unknown
 }
 
-/// Inspects a UDP payload for an RFC 9000 QUIC Initial Long Header packet.
+/// Inspects a UDP payload for QUIC Initial, Discord Voice IP Discovery, STUN Binding Request,
+/// or DTLS ClientHello. Fast-rejects SRTP voice packets (`0x80..=0xBF`) on the very first byte.
 #[must_use]
 pub fn inspect_udp_payload(payload: &[u8]) -> L7Inspect {
-    if let Some(quic) = parse_quic_initial(payload) {
+    let Some(&first) = payload.first() else {
+        return L7Inspect::Unknown;
+    };
+    if (first & 0xC0) == 0xC0
+        && let Some(quic) = parse_quic_initial(payload)
+    {
         return L7Inspect::QuicInitial(quic);
     }
+    if (first & 0xC0) == 0x00 {
+        if first == 0x00 && parse_discord_ip_discovery(payload) {
+            return L7Inspect::DiscordIpDiscovery;
+        }
+        if parse_stun_binding(payload) {
+            return L7Inspect::StunBinding;
+        }
+    }
+    if first == 0x16 && parse_dtls_client_hello(payload) {
+        return L7Inspect::DtlsClientHello;
+    }
     L7Inspect::Unknown
+}
+
+/// Detects an RFC 6347 / 9147 DTLS ClientHello (`0x16` + DTLS version + `handshake_type=0x01`),
+/// matching `bol-van/zapret2` `IsDTLSClientHello`.
+#[must_use]
+pub fn parse_dtls_client_hello(data: &[u8]) -> bool {
+    if data.len() < 25 || data[0] != 0x16 || data[13] != 0x01 {
+        return false;
+    }
+    let valid_ver = (data[1] == 0xFE && matches!(data[2], 0xFF | 0xFD | 0xFC))
+        || (data[1] == 0x01 && data[2] == 0x00);
+    if !valid_ver {
+        return false;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([data[11], data[12]]));
+    13usize.saturating_add(rec_len) <= data.len()
+}
+
+/// Detects a Discord Voice UDP IP Discovery request (70 or 74 bytes starting with `00 01 00 46`).
+#[must_use]
+pub fn parse_discord_ip_discovery(data: &[u8]) -> bool {
+    (data.len() == 70 || data.len() == 74)
+        && data[0] == 0x00
+        && data[1] == 0x01
+        && data[2] == 0x00
+        && data[3] == 0x46
+}
+
+/// Detects an RFC 5389 STUN message (Binding Request `0x0001`, Binding Response `0x0101`,
+/// Binding Indication `0x0011`, etc.), matching `bol-van/zapret2` `IsStunMessage`.
+#[must_use]
+pub fn parse_stun_binding(data: &[u8]) -> bool {
+    if data.len() < 20 || (data[0] & 0xC0) != 0 || (data[3] & 0x03) != 0 {
+        return false;
+    }
+    if data[4..8] != [0x21, 0x12, 0xA4, 0x42] {
+        return false;
+    }
+    let msg_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    msg_len <= data.len() - 20
 }
 
 /// Parses a TLS ClientHello record (`0x16 0x03 0x00..=0x04`) and extracts its SNI extension.
@@ -71,7 +135,8 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHelloInfo> {
         return None;
     }
     let record_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
-    let record_end = 5usize.checked_add(record_len)?.min(data.len());
+    let record_total_len = 5usize.checked_add(record_len)?;
+    let record_end = record_total_len.min(data.len());
     // HandshakeType = ClientHello (0x01)
     if data[5] != 0x01 {
         return None;
@@ -89,21 +154,21 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHelloInfo> {
     let session_id_len = usize::from(*data.get(pos)?);
     pos = pos.checked_add(1 + session_id_len)?;
     if pos + 2 > hs_end {
-        return Some(empty_tls_info());
+        return Some(empty_tls_info(record_total_len));
     }
 
     // Cipher suites
     let cs_len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
     pos = pos.checked_add(2 + cs_len)?;
     if pos + 1 > hs_end {
-        return Some(empty_tls_info());
+        return Some(empty_tls_info(record_total_len));
     }
 
     // Compression methods
     let comp_len = usize::from(*data.get(pos)?);
     pos = pos.checked_add(1 + comp_len)?;
     if pos + 2 > hs_end {
-        return Some(empty_tls_info());
+        return Some(empty_tls_info(record_total_len));
     }
 
     // Extensions
@@ -135,6 +200,7 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHelloInfo> {
                                 sni_offset: Some(name_offset),
                                 sni_len: Some(name_len),
                                 midsld_offset: Some(midsld),
+                                record_total_len,
                             });
                         }
                     }
@@ -144,15 +210,16 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHelloInfo> {
         pos += ext_len;
     }
 
-    Some(empty_tls_info())
+    Some(empty_tls_info(record_total_len))
 }
 
-fn empty_tls_info() -> TlsHelloInfo {
+fn empty_tls_info(record_total_len: usize) -> TlsHelloInfo {
     TlsHelloInfo {
         sni: None,
         sni_offset: None,
         sni_len: None,
         midsld_offset: None,
+        record_total_len,
     }
 }
 
@@ -310,16 +377,53 @@ pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     out
 }
 
-/// Builds a synthetic QUIC v1 Initial payload padded to `total_len` bytes (minimum 64).
+/// Builds a cryptographically valid RFC 9001 QUIC v1 Initial payload padded to `total_len` bytes
+/// (minimum 1200 bytes per RFC 9000 §14.1) carrying an encrypted TLS 1.3 ClientHello.
 #[must_use]
 pub fn build_quic_initial_payload(total_len: usize) -> Vec<u8> {
-    let len = total_len.max(64);
-    let mut out = vec![0u8; len];
-    out[0] = 0xC3; // Long header, fixed bit=1, Initial=00, reserved+pn_len
-    out[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes()); // QUIC v1
-    out[5] = 8; // DCID len
-    out[6..14].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
-    out[14] = 0; // SCID len
+    if total_len <= 1200 {
+        crate::quic::cached_quic_google_1200().to_vec()
+    } else if total_len == 1280 {
+        crate::quic::cached_quic_google_1280().to_vec()
+    } else {
+        crate::quic::build_valid_quic_initial(
+            "www.google.com",
+            &[0x78, 0xe7, 0x98, 0x46, 0xbb, 0xf3, 0x79, 0x84],
+            total_len,
+        )
+    }
+}
+
+/// Builds a synthetic 74-byte Discord Voice IP Discovery request (used in tests).
+#[must_use]
+pub fn build_discord_ip_discovery_payload(ssrc: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 74];
+    out[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x46]);
+    out[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    out
+}
+
+/// Builds a synthetic 20-byte RFC 5389 STUN Binding Request (used in tests).
+#[must_use]
+pub fn build_stun_binding_payload() -> Vec<u8> {
+    let mut out = vec![0u8; 20];
+    out[0..2].copy_from_slice(&[0x00, 0x01]); // Binding Request
+    out[2..4].copy_from_slice(&[0x00, 0x00]); // Message length = 0
+    out[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // STUN magic cookie
+    out[8..20].copy_from_slice(&[0xAB; 12]); // Transaction ID
+    out
+}
+
+/// Builds a synthetic RFC 6347 DTLS 1.2 ClientHello datagram (used in tests).
+#[must_use]
+pub fn build_dtls_client_hello_payload() -> Vec<u8> {
+    let mut out = vec![0u8; 64];
+    out[0] = 0x16; // Handshake
+    out[1] = 0xFE;
+    out[2] = 0xFD; // DTLS 1.2
+    out[11] = 0x00;
+    out[12] = 51; // fragment length
+    out[13] = 0x01; // ClientHello
     out
 }
 
@@ -382,5 +486,21 @@ mod tests {
         let mut truncated = build_tls_client_hello("claude.ai");
         truncated.truncate(45);
         assert!(parse_tls_client_hello(&truncated).is_some());
+    }
+
+    #[test]
+    fn detects_discord_ip_discovery_and_stun_binding_without_false_positives() {
+        let disc = build_discord_ip_discovery_payload(0x1122_3344);
+        assert_eq!(inspect_udp_payload(&disc), L7Inspect::DiscordIpDiscovery);
+
+        let stun = build_stun_binding_payload();
+        assert_eq!(inspect_udp_payload(&stun), L7Inspect::StunBinding);
+
+        let dtls = build_dtls_client_hello_payload();
+        assert_eq!(inspect_udp_payload(&dtls), L7Inspect::DtlsClientHello);
+
+        // Typical SRTP voice packet (starts with 0x80) must be Unknown
+        let srtp = vec![0x80u8; 74];
+        assert_eq!(inspect_udp_payload(&srtp), L7Inspect::Unknown);
     }
 }
