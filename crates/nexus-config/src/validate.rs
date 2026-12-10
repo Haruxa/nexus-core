@@ -80,6 +80,14 @@ pub fn validate_config(config: &NexusConfig) -> Result<(), NexusError> {
 
         let has_matcher = rule.domain.as_deref().is_some_and(|s| !s.trim().is_empty())
             || rule
+                .domain_exact
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || rule
+                .domain_keyword
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || rule
                 .ip_cidr
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
@@ -88,7 +96,12 @@ pub fn validate_config(config: &NexusConfig) -> Result<(), NexusError> {
                 .protocol
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-            || rule.app.as_deref().is_some_and(|s| !s.trim().is_empty());
+            || rule.app.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || rule
+                .geosite
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || rule.geoip.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         if !has_matcher {
             return Err(NexusError::validation(format!(

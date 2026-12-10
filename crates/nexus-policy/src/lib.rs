@@ -122,10 +122,136 @@ struct CompiledRule {
     id: String,
     action: RuleAction,
     domain: Option<String>,
+    domain_exact: Option<String>,
+    domain_keyword: Option<String>,
     cidr: Option<CidrNet>,
     port: Option<u16>,
     protocol: Option<String>,
     app: Option<String>,
+    geosite_domains: Vec<&'static str>,
+    geoip_cidrs: Vec<CidrNet>,
+}
+
+/// Curated offline `GEOSITE` domain groups (no external DB downloads required).
+#[must_use]
+pub fn builtin_geosite_domains(tag: &str) -> &'static [&'static str] {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "youtube" => &[
+            "youtube.com",
+            "youtu.be",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "youtubei.googleapis.com",
+        ],
+        "discord" => &[
+            "discord.com",
+            "discord.gg",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.media",
+            "discordcdn.com",
+            "discordstatus.com",
+        ],
+        "telegram" => &[
+            "telegram.org",
+            "t.me",
+            "tdesktop.com",
+            "telesco.pe",
+            "telegra.ph",
+            "telegram.me",
+        ],
+        "roblox" => &[
+            "roblox.com",
+            "rbxcdn.com",
+            "rbxinfra.net",
+            "rbxtrk.com",
+            "robloxlabs.com",
+        ],
+        "openai" | "ai" => &[
+            "openai.com",
+            "chatgpt.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+            "anthropic.com",
+            "claude.ai",
+        ],
+        "github" => &[
+            "github.com",
+            "githubusercontent.com",
+            "githubassets.com",
+            "github.io",
+        ],
+        "steam" => &[
+            "steampowered.com",
+            "steamcommunity.com",
+            "steamstatic.com",
+            "steamcontent.com",
+        ],
+        "twitch" => &["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"],
+        "ru" => &[
+            "ru",
+            "su",
+            "рф",
+            "vk.com",
+            "vk.ru",
+            "vkplay.ru",
+            "yandex.ru",
+            "ya.ru",
+            "gosuslugi.ru",
+            "sberbank.ru",
+            "tbank.ru",
+            "ozon.ru",
+            "wildberries.ru",
+            "avito.ru",
+        ],
+        "ads" => &[
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adservice.google.com",
+            "an.yandex.ru",
+            "mc.yandex.ru",
+            "ads.tiktok.com",
+        ],
+        _ => &[],
+    }
+}
+
+/// Curated offline `GEOIP` CIDR groups (no external MMDB downloads required).
+#[must_use]
+pub fn builtin_geoip_cidrs(tag: &str) -> &'static [&'static str] {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "lan" | "private" => &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10",
+        ],
+        "telegram" => &[
+            "91.108.4.0/22",
+            "91.108.8.0/22",
+            "91.108.12.0/22",
+            "91.108.16.0/22",
+            "91.108.56.0/22",
+            "149.154.160.0/20",
+            "91.105.192.0/23",
+            "185.76.151.0/24",
+        ],
+        "discord" => &["162.159.128.0/20", "104.29.0.0/16", "66.22.192.0/18"],
+        "cloudflare" => &[
+            "104.16.0.0/12",
+            "172.64.0.0/13",
+            "162.158.0.0/15",
+            "1.1.1.0/24",
+            "1.0.0.0/24",
+        ],
+        _ => &[],
+    }
 }
 
 /// Compiled, immutable first-match rule engine.
@@ -242,6 +368,62 @@ fn compile_entry(
         None
     };
 
+    let domain_exact = if let Some(d) = entry.domain_exact.as_deref() {
+        check_cap(MatchField::Domain)?;
+        let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() || norm.contains(char::is_whitespace) {
+            return Err(NexusError::validation(format!(
+                "rule '{id}' has invalid exact domain '{d}'"
+            )));
+        }
+        Some(norm)
+    } else {
+        None
+    };
+
+    let domain_keyword = if let Some(kw) = entry.domain_keyword.as_deref() {
+        check_cap(MatchField::Domain)?;
+        let norm = kw.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm.contains(char::is_whitespace) {
+            return Err(NexusError::validation(format!(
+                "rule '{id}' has invalid domain keyword '{kw}'"
+            )));
+        }
+        Some(norm)
+    } else {
+        None
+    };
+
+    let geosite_domains = if let Some(tag) = entry.geosite.as_deref() {
+        check_cap(MatchField::Domain)?;
+        let list = builtin_geosite_domains(tag);
+        if list.is_empty() {
+            return Err(NexusError::validation(format!(
+                "rule '{id}' references unknown built-in GEOSITE '{tag}'"
+            )));
+        }
+        list.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let geoip_cidrs = if let Some(tag) = entry.geoip.as_deref() {
+        check_cap(MatchField::IpCidr)?;
+        let list = builtin_geoip_cidrs(tag);
+        if list.is_empty() {
+            return Err(NexusError::validation(format!(
+                "rule '{id}' references unknown built-in GEOIP '{tag}'"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(list.len());
+        for c in list {
+            parsed.push(CidrNet::parse(c)?);
+        }
+        parsed
+    } else {
+        Vec::new()
+    };
+
     let cidr = if let Some(c) = entry.ip_cidr.as_deref() {
         check_cap(MatchField::IpCidr)?;
         Some(CidrNet::parse(c)?)
@@ -280,10 +462,14 @@ fn compile_entry(
     };
 
     if domain.is_none()
+        && domain_exact.is_none()
+        && domain_keyword.is_none()
         && cidr.is_none()
         && entry.port.is_none()
         && protocol.is_none()
         && app.is_none()
+        && geosite_domains.is_empty()
+        && geoip_cidrs.is_empty()
     {
         return Err(NexusError::validation(format!(
             "rule '{id}' must define at least one match condition"
@@ -294,10 +480,14 @@ fn compile_entry(
         id: id.to_string(),
         action: entry.action,
         domain,
+        domain_exact,
+        domain_keyword,
         cidr,
         port: entry.port,
         protocol,
         app,
+        geosite_domains,
+        geoip_cidrs,
     })
 }
 
@@ -315,8 +505,39 @@ fn eval_rule(
         };
         if !domain_matches(expected_domain, actual) {
             return Err(format!(
-                "domain '{actual}' did not match '{expected_domain}'"
+                "domain '{actual}' did not match suffix '{expected_domain}'"
             ));
+        }
+    }
+
+    if let Some(exact) = rule.domain_exact.as_deref() {
+        let Some(actual) = domain else {
+            return Err("flow has no domain".to_string());
+        };
+        if actual != exact {
+            return Err(format!("domain '{actual}' != exact '{exact}'"));
+        }
+    }
+
+    if let Some(keyword) = rule.domain_keyword.as_deref() {
+        let Some(actual) = domain else {
+            return Err("flow has no domain".to_string());
+        };
+        if !actual.contains(keyword) {
+            return Err(format!("domain '{actual}' lacks keyword '{keyword}'"));
+        }
+    }
+
+    if !rule.geosite_domains.is_empty() {
+        let Some(actual) = domain else {
+            return Err("flow has no domain".to_string());
+        };
+        if !rule
+            .geosite_domains
+            .iter()
+            .any(|pat| domain_matches(pat, actual))
+        {
+            return Err(format!("domain '{actual}' not in GEOSITE"));
         }
     }
 
@@ -326,6 +547,15 @@ fn eval_rule(
         };
         if !cidr.contains(actual_ip) {
             return Err(format!("IP {actual_ip} outside CIDR"));
+        }
+    }
+
+    if !rule.geoip_cidrs.is_empty() {
+        let Some(actual_ip) = ip else {
+            return Err("flow has no IP".to_string());
+        };
+        if !rule.geoip_cidrs.iter().any(|c| c.contains(actual_ip)) {
+            return Err(format!("IP {actual_ip} not in GEOIP"));
         }
     }
 
@@ -392,37 +622,25 @@ mod tests {
                     id: "specific-sub".to_string(),
                     action: RuleAction::Direct,
                     domain: Some("ads.youtube.com".to_string()),
-                    ip_cidr: None,
-                    port: None,
-                    protocol: None,
-                    app: None,
+                    ..RuleEntry::default()
                 },
                 RuleEntry {
                     id: "youtube-all".to_string(),
                     action: RuleAction::Zapret2,
                     domain: Some("youtube.com".to_string()),
-                    ip_cidr: None,
-                    port: None,
-                    protocol: None,
-                    app: None,
+                    ..RuleEntry::default()
                 },
                 RuleEntry {
                     id: "specific-ip".to_string(),
                     action: RuleAction::Block,
-                    domain: None,
                     ip_cidr: Some("10.0.1.0/24".to_string()),
-                    port: None,
-                    protocol: None,
-                    app: None,
+                    ..RuleEntry::default()
                 },
                 RuleEntry {
                     id: "broad-ip".to_string(),
                     action: RuleAction::Zapret2,
-                    domain: None,
                     ip_cidr: Some("10.0.0.0/16".to_string()),
-                    port: None,
-                    protocol: None,
-                    app: None,
+                    ..RuleEntry::default()
                 },
             ],
         };
@@ -473,11 +691,8 @@ mod tests {
             entries: vec![RuleEntry {
                 id: "game-app".to_string(),
                 action: RuleAction::Zapret2,
-                domain: None,
-                ip_cidr: None,
-                port: None,
-                protocol: None,
                 app: Some("valorant.exe".to_string()),
+                ..RuleEntry::default()
             }],
         };
 
@@ -486,5 +701,90 @@ mod tests {
         if let Err(e) = err {
             assert_eq!(e.code(), ErrorCode::Unsupported);
         }
+    }
+
+    #[test]
+    fn matches_mihomo_exact_keyword_geosite_and_geoip_rules() {
+        let cfg = RulesConfig {
+            default: RuleAction::Direct,
+            entries: vec![
+                RuleEntry {
+                    id: "exact".to_string(),
+                    action: RuleAction::Block,
+                    domain_exact: Some("discord.com".to_string()),
+                    ..RuleEntry::default()
+                },
+                RuleEntry {
+                    id: "kw".to_string(),
+                    action: RuleAction::Zapret2,
+                    domain_keyword: Some("roblox".to_string()),
+                    ..RuleEntry::default()
+                },
+                RuleEntry {
+                    id: "gs".to_string(),
+                    action: RuleAction::Zapret2,
+                    geosite: Some("youtube".to_string()),
+                    ..RuleEntry::default()
+                },
+                RuleEntry {
+                    id: "gi".to_string(),
+                    action: RuleAction::Direct,
+                    geoip: Some("lan".to_string()),
+                    ..RuleEntry::default()
+                },
+            ],
+        };
+        let eng = RuleEngine::compile(&cfg, None).unwrap_or_else(|e| panic!("compile failed: {e}"));
+
+        // Exact matches discord.com, not sub.discord.com
+        assert_eq!(
+            eng.explain(&FlowInput {
+                domain: Some("discord.com".to_string()),
+                ..FlowInput::default()
+            })
+            .matched_rule_id
+            .as_deref(),
+            Some("exact")
+        );
+        assert!(
+            eng.explain(&FlowInput {
+                domain: Some("cdn.discord.com".to_string()),
+                ..FlowInput::default()
+            })
+            .fallback_used
+        );
+
+        // Keyword matches any host containing 'roblox'
+        assert_eq!(
+            eng.explain(&FlowInput {
+                domain: Some("clientsettingscdn.roblox.com".to_string()),
+                ..FlowInput::default()
+            })
+            .matched_rule_id
+            .as_deref(),
+            Some("kw")
+        );
+
+        // GEOSITE youtube matches googlevideo.com
+        assert_eq!(
+            eng.explain(&FlowInput {
+                domain: Some("rr3.googlevideo.com".to_string()),
+                ..FlowInput::default()
+            })
+            .matched_rule_id
+            .as_deref(),
+            Some("gs")
+        );
+
+        // GEOIP lan matches 192.168.1.5
+        assert_eq!(
+            eng.explain(&FlowInput {
+                ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
+                ..FlowInput::default()
+            })
+            .matched_rule_id
+            .as_deref(),
+            Some("gi")
+        );
     }
 }

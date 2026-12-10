@@ -20,8 +20,8 @@ use crate::packet::{TransportProto, parse_packet, tcp_flags};
 
 const VOICE_KEEPALIVE_COOLDOWN: Duration = Duration::from_secs(3);
 
-const fn is_discord_voice_port(dst_port: u16) -> bool {
-    dst_port == 3478 || (dst_port >= 19294 && dst_port <= 19344) || dst_port >= 50000
+const fn is_voice_or_game_udp_port(dst_port: u16) -> bool {
+    dst_port == 3478 || (dst_port >= 19294 && dst_port <= 19344) || dst_port >= 49152
 }
 
 /// Platform-injectable process resolver mapping an outbound local socket to its executable basename
@@ -103,6 +103,25 @@ impl EngineStats {
             active_flows,
         }
     }
+}
+
+/// Serializable live connection entry returned by `/v1/engine/connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveConnectionSnapshot {
+    pub id: String,
+    pub proto: String,
+    pub src_port: u16,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub host: Option<String>,
+    pub process: Option<String>,
+    pub action: RuleAction,
+    pub matched_rule_id: Option<String>,
+    pub desynced: bool,
+    pub packets: u32,
+    pub bytes: u64,
+    pub age_ms: u64,
+    pub idle_ms: u64,
 }
 
 /// Atomically swappable policy bundle (rules + desync strategy).
@@ -205,6 +224,58 @@ impl PacketPipeline {
         self.stats.snapshot(active)
     }
 
+    /// Returns up to `limit` recent/active tracked flows for the live Connections monitor.
+    /// Resolves missing process names on demand so normal dataplane traffic incurs zero PID lookup overhead.
+    #[must_use]
+    pub fn active_connections(&self, limit: usize) -> Vec<ActiveConnectionSnapshot> {
+        let now = Instant::now();
+        let default_action = self.current_policy().rules.default;
+        let flows = match self.conntrack.lock() {
+            Ok(ct) => ct.snapshot_recent(now, limit.clamp(1, 500)),
+            Err(_) => return Vec::new(),
+        };
+
+        flows
+            .into_iter()
+            .map(|entry| {
+                let st = entry.state;
+                let key = entry.key;
+                let process = st.cached_process.or_else(|| {
+                    self.process_resolver
+                        .resolve_process(key.proto, key.src_ip, key.src_port)
+                });
+                let age_ms =
+                    u64::try_from(now.saturating_duration_since(st.first_seen).as_millis())
+                        .unwrap_or(u64::MAX);
+                let idle_ms =
+                    u64::try_from(now.saturating_duration_since(st.last_seen).as_millis())
+                        .unwrap_or(u64::MAX);
+                ActiveConnectionSnapshot {
+                    id: format!(
+                        "{}:{}-{}:{}",
+                        key.proto.as_str(),
+                        key.src_port,
+                        key.dst_ip,
+                        key.dst_port
+                    ),
+                    proto: key.proto.as_str().to_string(),
+                    src_port: key.src_port,
+                    dst_ip: key.dst_ip.to_string(),
+                    dst_port: key.dst_port,
+                    host: st.cached_sni,
+                    process,
+                    action: st.cached_action.unwrap_or(default_action),
+                    matched_rule_id: st.matched_rule_id,
+                    desynced: st.desynced,
+                    packets: st.data_packets_seen,
+                    bytes: st.bytes_out,
+                    age_ms,
+                    idle_ms,
+                }
+            })
+            .collect()
+    }
+
     /// Clears connection tracking state (called on engine stop).
     pub fn clear_conntrack(&self) {
         if let Ok(mut ct) = self.conntrack.lock() {
@@ -272,6 +343,9 @@ impl PacketPipeline {
             };
             let st = ct.touch(key, now);
             st.data_packets_seen = st.data_packets_seen.saturating_add(1);
+            st.bytes_out = st
+                .bytes_out
+                .saturating_add(u64::try_from(raw.len()).unwrap_or(0));
             if st.desynced && st.cached_action != Some(RuleAction::Block) {
                 self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
                 return PacketVerdict::ForwardOriginal;
@@ -405,10 +479,13 @@ impl PacketPipeline {
             L7Inspect::DiscordIpDiscovery | L7Inspect::StunBinding | L7Inspect::DtlsClientHello
         );
         // Flowseal `GameFilter UDP --out-range=-n2 --payload=all` equivalent: prime TSPU on the
-        // first 2 outbound packets of any new Discord Voice UDP 5-tuple (or right after hot-reload).
+        // first 2 outbound packets of any new Discord Voice / Roblox RakNet UDP 5-tuple (`49152+`)
+        // OR any `1024+` UDP flow explicitly matched by a user `PROCESS-NAME` / `DST-PORT` bypass rule.
+        let is_explicit_game_udp_rule =
+            !fallback_used && action == RuleAction::Zapret2 && parsed.dst_port >= 1024;
         let is_voice_initial_raw = parsed.proto == TransportProto::Udp
             && matches!(l7, L7Inspect::Unknown)
-            && is_discord_voice_port(parsed.dst_port)
+            && (is_voice_or_game_udp_port(parsed.dst_port) || is_explicit_game_udp_rule)
             && data_packets_seen <= 2
             && policy.strategy.discord_voice_desync
             && policy.strategy.voice_method != NativeVoiceMethod::Disabled;
@@ -428,7 +505,16 @@ impl PacketPipeline {
 
         if let Ok(mut ct) = self.conntrack.lock() {
             let st = ct.touch(key, now);
-            st.cached_action = Some(action);
+            st.cached_action = Some(if should_block {
+                RuleAction::Block
+            } else if should_desync {
+                RuleAction::Zapret2
+            } else {
+                action
+            });
+            if matched_rule_id.is_some() {
+                st.matched_rule_id.clone_from(&matched_rule_id);
+            }
         }
 
         if should_block {
@@ -483,6 +569,14 @@ impl PacketPipeline {
                         }
                     } else if is_voice_l7 || is_voice_initial_raw {
                         st.last_voice_desync = Some(now);
+                        // For custom non-voice game UDP flows primed via an explicit rule, lock
+                        // into the <5ns fast-path after packet #2 so live gameplay has zero overhead.
+                        if is_explicit_game_udp_rule
+                            && !is_voice_or_game_udp_port(parsed.dst_port)
+                            && data_packets_seen >= 2
+                        {
+                            st.desynced = true;
+                        }
                     }
                 }
                 self.stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
@@ -533,20 +627,14 @@ mod tests {
                     RuleEntry {
                         id: "mc-direct".to_string(),
                         action: RuleAction::Direct,
-                        domain: None,
-                        ip_cidr: None,
-                        port: None,
-                        protocol: None,
                         app: Some("java.exe".to_string()),
+                        ..RuleEntry::default()
                     },
                     RuleEntry {
                         id: "discord-desync".to_string(),
                         action: RuleAction::Zapret2,
-                        domain: None,
-                        ip_cidr: None,
-                        port: None,
-                        protocol: None,
                         app: Some("discord.exe".to_string()),
+                        ..RuleEntry::default()
                     },
                 ],
             },
@@ -606,10 +694,7 @@ mod tests {
                     id: "block-ads".to_string(),
                     action: RuleAction::Block,
                     domain: Some("ads.example.com".to_string()),
-                    ip_cidr: None,
-                    port: None,
-                    protocol: None,
-                    app: None,
+                    ..RuleEntry::default()
                 }],
             },
             strategy: DesyncStrategy::default(),
@@ -801,5 +886,61 @@ mod tests {
             pipe.process_outbound(&pkt3_app),
             PacketVerdict::ForwardOriginal
         );
+    }
+
+    #[test]
+    fn process_name_game_rule_primes_first_two_udp_packets_and_forwards_unmatched_games() {
+        use crate::packet::build_ipv4_udp_packet;
+
+        let mut proc_map = HashMap::new();
+        proc_map.insert(60101, "robloxplayerbeta.exe".to_string());
+        proc_map.insert(60102, "cs2.exe".to_string());
+
+        let policy = EnginePolicy {
+            rules: RulesConfig {
+                default: RuleAction::Direct,
+                entries: vec![RuleEntry {
+                    id: "roblox-bypass".to_string(),
+                    action: RuleAction::Zapret2,
+                    app: Some("RobloxPlayerBeta.exe".to_string()),
+                    ..RuleEntry::default()
+                }],
+            },
+            strategy: DesyncStrategy::default(),
+            desync_unmatched_handshakes: true,
+        };
+        let pipe = PacketPipeline::new(policy, Arc::new(MapProcessResolver(proc_map)));
+        let src = Ipv4Addr::new(192, 168, 1, 10);
+        let dst = Ipv4Addr::new(128, 116, 44, 10);
+        let raknet_open = [0x05u8, 0x00, 0xFF, 0xFF, 0x00, 0xFE, 0xFE, 0xFE, 0xFE, 0xFD];
+
+        // Roblox on custom UDP port 27015 (below 49152): packets 1..=2 primed, packet 3+ fast-path
+        let roblox_pkt = build_ipv4_udp_packet(src, dst, 60101, 27015, 64, &raknet_open);
+        assert!(matches!(
+            pipe.process_outbound(&roblox_pkt),
+            PacketVerdict::Inject(_)
+        ));
+        assert!(matches!(
+            pipe.process_outbound(&roblox_pkt),
+            PacketVerdict::Inject(_)
+        ));
+        assert_eq!(
+            pipe.process_outbound(&roblox_pkt),
+            PacketVerdict::ForwardOriginal
+        );
+
+        // Unmatched game (cs2.exe) on UDP 27015 MUST pass straight through with zero desync!
+        let cs2_pkt = build_ipv4_udp_packet(src, dst, 60102, 27015, 64, &raknet_open);
+        assert_eq!(
+            pipe.process_outbound(&cs2_pkt),
+            PacketVerdict::ForwardOriginal
+        );
+
+        // Roblox on default RakNet port 49200 works even without a custom rule
+        let raknet_high = build_ipv4_udp_packet(src, dst, 60102, 49200, 64, &raknet_open);
+        assert!(matches!(
+            pipe.process_outbound(&raknet_high),
+            PacketVerdict::Inject(_)
+        ));
     }
 }

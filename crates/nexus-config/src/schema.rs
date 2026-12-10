@@ -100,21 +100,38 @@ pub struct RulesConfig {
     pub entries: Vec<RuleEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleEntry {
     pub id: String,
     pub action: RuleAction,
+    /// `DOMAIN-SUFFIX`: matches domain and all subdomains (e.g. `youtube.com`).
     #[serde(default)]
     pub domain: Option<String>,
+    /// `DOMAIN`: exact hostname match only (e.g. `discord.com`).
+    #[serde(default)]
+    pub domain_exact: Option<String>,
+    /// `DOMAIN-KEYWORD`: case-insensitive substring match on SNI / HTTP Host.
+    #[serde(default)]
+    pub domain_keyword: Option<String>,
+    /// `IP-CIDR`: IPv4/IPv6 CIDR subnet match.
     #[serde(default)]
     pub ip_cidr: Option<String>,
+    /// `DST-PORT`: destination TCP/UDP port.
     #[serde(default)]
     pub port: Option<u16>,
+    /// `NETWORK`: transport protocol (`tcp` or `udp`).
     #[serde(default)]
     pub protocol: Option<String>,
+    /// `PROCESS-NAME`: Windows executable basename (e.g. `RobloxPlayerBeta.exe`).
     #[serde(default)]
     pub app: Option<String>,
+    /// `GEOSITE`: built-in offline curated domain group (`youtube`, `discord`, `roblox`, ...).
+    #[serde(default)]
+    pub geosite: Option<String>,
+    /// `GEOIP`: built-in offline curated CIDR group (`lan`, `telegram`, `discord`, `cloudflare`).
+    #[serde(default)]
+    pub geoip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

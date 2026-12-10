@@ -149,10 +149,7 @@ mod tests {
                 id: "yt".to_string(),
                 action: RuleAction::Zapret2,
                 domain: Some("youtube.com".to_string()),
-                ip_cidr: None,
-                port: None,
-                protocol: None,
-                app: None,
+                ..RuleEntry::default()
             }],
         };
         let eng1 = match RuleEngine::compile(&cfg1, None) {
@@ -195,10 +192,7 @@ mod tests {
                 id: "yt-block".to_string(),
                 action: RuleAction::Block,
                 domain: Some("youtube.com".to_string()),
-                ip_cidr: None,
-                port: None,
-                protocol: None,
-                app: None,
+                ..RuleEntry::default()
             }],
         };
         let eng2 = match RuleEngine::compile(&cfg2, None) {

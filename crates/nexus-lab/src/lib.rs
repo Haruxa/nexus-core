@@ -98,10 +98,9 @@ mod tests {
                 id: "yt".to_string(),
                 action: RuleAction::Zapret2,
                 domain: Some("youtube.com".to_string()),
-                ip_cidr: None,
                 port: Some(443),
                 protocol: Some("tcp".to_string()),
-                app: None,
+                ..RuleEntry::default()
             }],
         };
         let engine = match RuleEngine::compile(&cfg, None) {

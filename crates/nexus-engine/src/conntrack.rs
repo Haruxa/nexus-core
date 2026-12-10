@@ -27,16 +27,26 @@ pub struct FlowKey {
 /// Per-flow state cached across packets of the same connection.
 #[derive(Debug, Clone)]
 pub struct FlowState {
+    pub first_seen: Instant,
     pub last_seen: Instant,
     pub last_voice_desync: Option<Instant>,
     pub data_packets_seen: u32,
+    pub bytes_out: u64,
     /// Remaining bytes of a multi-segment TLS ClientHello (e.g. Chrome ML-KEM > 1460 B)
     /// that must still be split so SNI in TCP packet #2 does not leak unsplit to DPI.
     pub remaining_tls_hello_bytes: usize,
     pub desynced: bool,
     pub cached_action: Option<RuleAction>,
+    pub matched_rule_id: Option<String>,
     pub cached_sni: Option<String>,
     pub cached_process: Option<String>,
+}
+
+/// Point-in-time snapshot of a tracked flow exported for the Connections inspector.
+#[derive(Debug, Clone)]
+pub struct TrackedFlowSnapshot {
+    pub key: FlowKey,
+    pub state: FlowState,
 }
 
 /// Bounded in-memory connection table.
@@ -80,17 +90,37 @@ impl Conntrack {
             self.evict(now);
         }
         let entry = self.flows.entry(key).or_insert_with(|| FlowState {
+            first_seen: now,
             last_seen: now,
             last_voice_desync: None,
             data_packets_seen: 0,
+            bytes_out: 0,
             remaining_tls_hello_bytes: 0,
             desynced: false,
             cached_action: None,
+            matched_rule_id: None,
             cached_sni: None,
             cached_process: None,
         });
         entry.last_seen = now;
         entry
+    }
+
+    /// Returns up to `limit` non-expired tracked flows sorted newest-first by `last_seen`.
+    #[must_use]
+    pub fn snapshot_recent(&self, now: Instant, limit: usize) -> Vec<TrackedFlowSnapshot> {
+        let mut items: Vec<TrackedFlowSnapshot> = self
+            .flows
+            .iter()
+            .filter(|(_, st)| now.saturating_duration_since(st.last_seen) < self.idle_ttl)
+            .map(|(&key, st)| TrackedFlowSnapshot {
+                key,
+                state: st.clone(),
+            })
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.state.last_seen));
+        items.truncate(limit);
+        items
     }
 
     /// Removes a closed flow (e.g. on TCP FIN/RST).

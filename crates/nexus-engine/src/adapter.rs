@@ -1,13 +1,14 @@
 //! `NexusEngineAdapter` implementing `nexus_backend::BackendAdapter` with atomic hot-reload,
 //! real `MatchField::App` capability, and pluggable `PacketTransport` (live WinDivert or mock).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 use nexus_backend::{BackendAdapter, BackendHealthReport, ReconcileOutcome, ReloadOutcome};
-use nexus_config::ConfigSnapshot;
+use nexus_config::{ConfigSnapshot, RuleAction, RulesConfig};
 use nexus_types::{
     BackendCapabilities, BackendId, BackendStatus, BackendTrustStatus, MatchField, NexusError,
     ReloadScope, RoutingMode,
@@ -60,16 +61,96 @@ pub trait PacketTransport: Send + Sync + std::fmt::Debug {
 }
 
 /// Default WinDivert capture filter targeting HTTP/HTTPS, Discord Media TCP ports
-/// (`2053, 2083, 2087, 2096, 8443`), QUIC (`UDP 443`), and the full Discord Voice / WebRTC UDP
-/// ranges (`3478`, `19294..=19344`, `50000..=65535`). Prepends `!impostor` (matching `zapret2`)
-/// to prevent re-capture loops with other WFP callouts; SRTP audio fast-rejects in <5ns.
-pub const DEFAULT_CAPTURE_FILTER: &str = "!impostor and outbound and !loopback and (((tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength > 0) or udp.DstPort == 443 or udp.DstPort == 3478 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or udp.DstPort >= 50000)";
+/// (`2053, 2083, 2087, 2096, 8443`), QUIC (`UDP 443`), Discord Voice / WebRTC (`3478`,
+/// `19294..=19344`), and the full ephemeral game/voice UDP range (`49152..=65535`, covering
+/// both Roblox RakNet and Discord Voice). Prepends `!impostor` (matching `zapret2`) to prevent
+/// re-capture loops; SRTP audio and unmatched game traffic fast-reject in <5ns.
+pub const DEFAULT_CAPTURE_FILTER: &str = "!impostor and outbound and !loopback and (((tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength > 0) or udp.DstPort == 443 or udp.DstPort == 3478 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or udp.DstPort >= 49152)";
+
+/// Maximum number of explicit custom `DST-PORT` clauses appended to a dynamic WinDivert filter.
+const MAX_DYNAMIC_FILTER_PORTS: usize = 32;
+
+const BASE_TCP_PORTS: [u16; 7] = [80, 443, 2053, 2083, 2087, 2096, 8443];
+
+/// Dynamically constructs the WinDivert capture filter from the active rule set:
+/// - Always captures standard web/TLS, QUIC (`UDP 443`), Discord Voice (`3478`, `19294..=19344`),
+///   and the full Roblox/Voice high-UDP range (`49152..=65535`).
+/// - When any `PROCESS-NAME` (`app`) rule has action `Zapret2` or `Block`, widens UDP capture to
+///   `udp.DstPort >= 1024` so custom games on non-ephemeral ports (e.g. `27015`, `7777`) are
+///   intercepted cleanly while unmatched apps pass straight through in `<5ns`.
+/// - When explicit `DST-PORT` rules exist with action `Zapret2` or `Block`, includes their TCP
+///   and UDP ports directly in the capture expression (deduplicated, bounded).
+#[must_use]
+pub fn build_capture_filter(rules: &RulesConfig) -> String {
+    let has_active_app_rule = rules.entries.iter().any(|r| {
+        (r.app.is_some()
+            || r.protocol
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("udp") && r.port.is_none()))
+            && matches!(r.action, RuleAction::Zapret2 | RuleAction::Block)
+    });
+
+    let mut extra_ports = BTreeSet::new();
+    for entry in &rules.entries {
+        if let Some(port) = entry.port
+            && matches!(entry.action, RuleAction::Zapret2 | RuleAction::Block)
+        {
+            extra_ports.insert(port);
+            if extra_ports.len() >= MAX_DYNAMIC_FILTER_PORTS {
+                break;
+            }
+        }
+    }
+
+    if !has_active_app_rule && extra_ports.is_empty() {
+        return DEFAULT_CAPTURE_FILTER.to_string();
+    }
+
+    let mut tcp_ports: Vec<u16> = BASE_TCP_PORTS.to_vec();
+    for &port in &extra_ports {
+        if !tcp_ports.contains(&port) {
+            tcp_ports.push(port);
+        }
+    }
+    let tcp_expr = tcp_ports
+        .iter()
+        .map(|p| format!("tcp.DstPort == {p}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+
+    let mut clauses = vec![format!("(({tcp_expr}) and tcp.PayloadLength > 0)")];
+    clauses.push("udp.DstPort == 443".to_string());
+
+    if has_active_app_rule {
+        clauses.push("udp.DstPort >= 1024".to_string());
+    } else {
+        clauses.push("udp.DstPort == 3478".to_string());
+        clauses.push("(udp.DstPort >= 19294 and udp.DstPort <= 19344)".to_string());
+        clauses.push("udp.DstPort >= 49152".to_string());
+    }
+
+    for port in extra_ports {
+        let already_udp = port == 443
+            || (has_active_app_rule && port >= 1024)
+            || (!has_active_app_rule
+                && (port == 3478 || (19294..=19344).contains(&port) || port >= 49152));
+        if !already_udp {
+            clauses.push(format!("udp.DstPort == {port}"));
+        }
+    }
+
+    format!(
+        "!impostor and outbound and !loopback and ({})",
+        clauses.join(" or ")
+    )
+}
 
 struct RunningHandle {
     stop_flag: Arc<AtomicBool>,
     shutdown_fn: Arc<dyn Fn() + Send + Sync>,
     worker: Option<JoinHandle<()>>,
     last_worker_error: Arc<Mutex<Option<String>>>,
+    active_filter: String,
 }
 
 /// Built-in native Rust DPI-bypass engine implementing `BackendAdapter`.
@@ -77,7 +158,6 @@ pub struct NexusEngineAdapter {
     version: String,
     transport: Arc<dyn PacketTransport>,
     pipeline: Arc<PacketPipeline>,
-    capture_filter: String,
     running: Mutex<Option<RunningHandle>>,
 }
 
@@ -86,7 +166,6 @@ impl std::fmt::Debug for NexusEngineAdapter {
         f.debug_struct("NexusEngineAdapter")
             .field("version", &self.version)
             .field("transport", &self.transport)
-            .field("capture_filter", &self.capture_filter)
             .finish_non_exhaustive()
     }
 }
@@ -109,7 +188,6 @@ impl NexusEngineAdapter {
             version: env!("CARGO_PKG_VERSION").to_string(),
             transport,
             pipeline,
-            capture_filter: DEFAULT_CAPTURE_FILTER.to_string(),
             running: Mutex::new(None),
         }
     }
@@ -142,6 +220,69 @@ impl NexusEngineAdapter {
     #[must_use]
     pub fn pipeline(&self) -> &Arc<PacketPipeline> {
         &self.pipeline
+    }
+
+    fn open_and_spawn(&self, filter: &str) -> Result<RunningHandle, NexusError> {
+        let mut session = self.transport.open(filter)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop_flag);
+        let pipeline = Arc::clone(&self.pipeline);
+        let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_err_worker = Arc::clone(&last_err);
+        let shutdown_fn = session.shutdown_handle();
+
+        let worker = std::thread::Builder::new()
+            .name("nexus-engine-dataplane".to_string())
+            .spawn(move || {
+                while !stop_worker.load(Ordering::Acquire) {
+                    match session.recv() {
+                        Ok(Some(captured)) => match pipeline.process_outbound(&captured.bytes) {
+                            PacketVerdict::ForwardOriginal => {
+                                if session
+                                    .send(&captured.bytes, &captured.addr, false)
+                                    .is_err()
+                                {
+                                    pipeline.record_send_error();
+                                }
+                            }
+                            PacketVerdict::Drop => {}
+                            PacketVerdict::Inject(packets) => {
+                                for pkt in packets {
+                                    if session.send(&pkt, &captured.addr, true).is_err() {
+                                        pipeline.record_send_error();
+                                    }
+                                }
+                            }
+                        },
+                        Ok(None) => {
+                            if stop_worker.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(err) => {
+                            if !stop_worker.load(Ordering::Acquire)
+                                && let Ok(mut guard) = last_err_worker.lock()
+                            {
+                                *guard = Some(err.to_string());
+                            }
+                            break;
+                        }
+                    }
+                }
+                session.shutdown();
+            })
+            .map_err(|err| {
+                NexusError::Internal(format!("failed to spawn nexus-engine worker thread: {err}"))
+            })?;
+
+        Ok(RunningHandle {
+            stop_flag,
+            shutdown_fn,
+            worker: Some(worker),
+            last_worker_error: last_err,
+            active_filter: filter.to_string(),
+        })
     }
 
     fn stop_sync(&self) {
@@ -227,69 +368,13 @@ impl BackendAdapter for NexusEngineAdapter {
         self.prepare(snapshot).await?;
         self.stop_sync();
 
-        let mut session = self.transport.open(&self.capture_filter)?;
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_worker = Arc::clone(&stop_flag);
-        let pipeline = Arc::clone(&self.pipeline);
-        let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let last_err_worker = Arc::clone(&last_err);
-        let shutdown_fn = session.shutdown_handle();
-
-        let worker = std::thread::Builder::new()
-            .name("nexus-engine-dataplane".to_string())
-            .spawn(move || {
-                while !stop_worker.load(Ordering::Acquire) {
-                    match session.recv() {
-                        Ok(Some(captured)) => match pipeline.process_outbound(&captured.bytes) {
-                            PacketVerdict::ForwardOriginal => {
-                                if session
-                                    .send(&captured.bytes, &captured.addr, false)
-                                    .is_err()
-                                {
-                                    pipeline.record_send_error();
-                                }
-                            }
-                            PacketVerdict::Drop => {}
-                            PacketVerdict::Inject(packets) => {
-                                for pkt in packets {
-                                    if session.send(&pkt, &captured.addr, true).is_err() {
-                                        pipeline.record_send_error();
-                                    }
-                                }
-                            }
-                        },
-                        Ok(None) => {
-                            if stop_worker.load(Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        Err(err) => {
-                            if !stop_worker.load(Ordering::Acquire)
-                                && let Ok(mut guard) = last_err_worker.lock()
-                            {
-                                *guard = Some(err.to_string());
-                            }
-                            break;
-                        }
-                    }
-                }
-                session.shutdown();
-            })
-            .map_err(|err| {
-                NexusError::Internal(format!("failed to spawn nexus-engine worker thread: {err}"))
-            })?;
-
+        let filter = build_capture_filter(&snapshot.config.rules);
+        let handle = self.open_and_spawn(&filter)?;
         let mut guard = self
             .running
             .lock()
             .map_err(|_| NexusError::Internal("nexus-engine lock poisoned".to_string()))?;
-        *guard = Some(RunningHandle {
-            stop_flag,
-            shutdown_fn,
-            worker: Some(worker),
-            last_worker_error: last_err,
-        });
+        *guard = Some(handle);
         Ok(())
     }
 
@@ -349,6 +434,25 @@ impl BackendAdapter for NexusEngineAdapter {
 
     async fn reload(&self, snapshot: &ConfigSnapshot) -> Result<ReloadOutcome, NexusError> {
         self.prepare(snapshot).await?;
+        let desired_filter = build_capture_filter(&snapshot.config.rules);
+        let needs_reopen = {
+            let guard = self
+                .running
+                .lock()
+                .map_err(|_| NexusError::Internal("nexus-engine lock poisoned".to_string()))?;
+            guard
+                .as_ref()
+                .is_some_and(|h| h.active_filter != desired_filter)
+        };
+        if needs_reopen {
+            self.stop_sync();
+            let handle = self.open_and_spawn(&desired_filter)?;
+            let mut guard = self
+                .running
+                .lock()
+                .map_err(|_| NexusError::Internal("nexus-engine lock poisoned".to_string()))?;
+            *guard = Some(handle);
+        }
         Ok(ReloadOutcome::AppliedAtomically)
     }
 }
@@ -369,6 +473,7 @@ mod tests {
     struct MockTransport {
         incoming: Arc<Mutex<VecDeque<CapturedPacket>>>,
         sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        opened_filters: Arc<Mutex<Vec<String>>>,
     }
 
     struct MockSession {
@@ -406,7 +511,10 @@ mod tests {
             (BackendTrustStatus::Verified, true, None)
         }
 
-        fn open(&self, _filter: &str) -> Result<Box<dyn CaptureSession>, NexusError> {
+        fn open(&self, filter: &str) -> Result<Box<dyn CaptureSession>, NexusError> {
+            if let Ok(mut filters) = self.opened_filters.lock() {
+                filters.push(filter.to_string());
+            }
             Ok(Box::new(MockSession {
                 incoming: Arc::clone(&self.incoming),
                 sent: Arc::clone(&self.sent),
@@ -433,9 +541,11 @@ mod tests {
             addr: PacketAddress { raw: vec![0; 16] },
         }])));
         let sent = Arc::new(Mutex::new(Vec::new()));
+        let opened_filters = Arc::new(Mutex::new(Vec::new()));
         let transport = Arc::new(MockTransport {
             incoming,
             sent: Arc::clone(&sent),
+            opened_filters: Arc::clone(&opened_filters),
         });
 
         let adapter = NexusEngineAdapter::new(
@@ -490,5 +600,111 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("health failed: {e}"));
         assert!(!stopped_health.alive);
+    }
+
+    #[test]
+    fn capture_filter_covers_roblox_and_expands_for_app_and_port_rules() {
+        use nexus_config::RuleEntry;
+
+        let default_filter = build_capture_filter(&RulesConfig::default());
+        assert!(default_filter.contains("udp.DstPort >= 49152"));
+        assert!(!default_filter.contains("udp.DstPort >= 1024"));
+
+        // Direct PROCESS-NAME rule must NOT widen UDP capture unnecessarily.
+        let direct_only = RulesConfig {
+            default: RuleAction::Direct,
+            entries: vec![RuleEntry {
+                id: "cs2-direct".to_string(),
+                action: RuleAction::Direct,
+                app: Some("cs2.exe".to_string()),
+                ..RuleEntry::default()
+            }],
+        };
+        assert_eq!(build_capture_filter(&direct_only), DEFAULT_CAPTURE_FILTER);
+
+        // Active PROCESS-NAME bypass rule widens UDP to >= 1024, and explicit DST-PORT adds port.
+        let game_rules = RulesConfig {
+            default: RuleAction::Direct,
+            entries: vec![
+                RuleEntry {
+                    id: "roblox-bypass".to_string(),
+                    action: RuleAction::Zapret2,
+                    app: Some("RobloxPlayerBeta.exe".to_string()),
+                    ..RuleEntry::default()
+                },
+                RuleEntry {
+                    id: "custom-port".to_string(),
+                    action: RuleAction::Zapret2,
+                    port: Some(7777),
+                    ..RuleEntry::default()
+                },
+            ],
+        };
+        let dynamic = build_capture_filter(&game_rules);
+        assert!(dynamic.contains("udp.DstPort >= 1024"));
+        assert!(dynamic.contains("tcp.DstPort == 7777"));
+    }
+
+    #[tokio::test]
+    async fn reload_reopens_capture_session_when_game_rule_widens_filter() {
+        use nexus_config::RuleEntry;
+
+        let opened_filters = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(MockTransport {
+            incoming: Arc::new(Mutex::new(VecDeque::new())),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            opened_filters: Arc::clone(&opened_filters),
+        });
+        let adapter = NexusEngineAdapter::new(
+            transport,
+            Arc::new(NoopProcessResolver),
+            DesyncStrategy::default(),
+        );
+        let snap1 = ConfigSnapshot {
+            revision: 1,
+            config: NexusConfig::default(),
+            sha256: "0".repeat(64),
+        };
+        adapter
+            .start(&snap1)
+            .await
+            .unwrap_or_else(|e| panic!("start failed: {e}"));
+
+        // Reload with identical filter -> no reopen (stays at 1 open)
+        adapter
+            .reload(&snap1)
+            .await
+            .unwrap_or_else(|e| panic!("reload 1 failed: {e}"));
+        assert_eq!(opened_filters.lock().map_or(0, |f| f.len()), 1);
+
+        // Reload after adding PROCESS-NAME bypass rule -> reopens capture with widened UDP >= 1024
+        let mut cfg2 = NexusConfig::default();
+        cfg2.rules.entries.push(RuleEntry {
+            id: "roblox".to_string(),
+            action: RuleAction::Zapret2,
+            app: Some("RobloxPlayerBeta.exe".to_string()),
+            ..RuleEntry::default()
+        });
+        let snap2 = ConfigSnapshot {
+            revision: 2,
+            config: cfg2,
+            sha256: "1".repeat(64),
+        };
+        adapter
+            .reload(&snap2)
+            .await
+            .unwrap_or_else(|e| panic!("reload 2 failed: {e}"));
+
+        let filters = opened_filters
+            .lock()
+            .map_or_else(|_| Vec::new(), |f| f.clone());
+        assert_eq!(filters.len(), 2);
+        assert!(filters[0].contains("udp.DstPort >= 49152"));
+        assert!(filters[1].contains("udp.DstPort >= 1024"));
+
+        adapter
+            .stop()
+            .await
+            .unwrap_or_else(|e| panic!("stop failed: {e}"));
     }
 }

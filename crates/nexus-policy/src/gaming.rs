@@ -87,6 +87,7 @@ pub fn compile_gaming_guard(
             } else {
                 None
             },
+            ..RuleEntry::default()
         });
     }
 

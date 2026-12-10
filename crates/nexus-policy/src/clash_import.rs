@@ -101,10 +101,14 @@ struct ClashRuleProvider {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RuleDedupeKey {
     domain: Option<String>,
+    domain_exact: Option<String>,
+    domain_keyword: Option<String>,
     ip_cidr: Option<String>,
     port: Option<u16>,
     protocol: Option<String>,
     app: Option<String>,
+    geosite: Option<String>,
+    geoip: Option<String>,
 }
 
 /// Parses and converts a Clash Party / Mihomo `.yaml` override or `payload:` rule list
@@ -259,7 +263,24 @@ fn process_clash_rule_line(
     let action = map_target_action(parts[2], options.proxy_action);
 
     match kind.as_str() {
-        "DOMAIN" | "DOMAIN-SUFFIX" => {
+        "DOMAIN" => {
+            if let Some(domain) = normalize_domain(value) {
+                push_rule(
+                    report,
+                    seen,
+                    seq,
+                    RuleEntry {
+                        id: String::new(),
+                        action,
+                        domain_exact: Some(domain),
+                        ..RuleEntry::default()
+                    },
+                );
+            } else {
+                report.skipped_other_count += 1;
+            }
+        }
+        "DOMAIN-SUFFIX" => {
             if let Some(domain) = normalize_domain(value) {
                 push_rule(
                     report,
@@ -269,10 +290,7 @@ fn process_clash_rule_line(
                         id: String::new(),
                         action,
                         domain: Some(domain),
-                        ip_cidr: None,
-                        port: None,
-                        protocol: None,
-                        app: None,
+                        ..RuleEntry::default()
                     },
                 );
             } else {
@@ -291,16 +309,11 @@ fn process_clash_rule_line(
                             id: String::new(),
                             action,
                             domain: Some(dom.to_owned()),
-                            ip_cidr: None,
-                            port: None,
-                            protocol: None,
-                            app: None,
+                            ..RuleEntry::default()
                         },
                     );
                 }
-            } else if value.contains('.')
-                && let Some(domain) = normalize_domain(value)
-            {
+            } else if !value.trim().is_empty() {
                 push_rule(
                     report,
                     seen,
@@ -308,21 +321,12 @@ fn process_clash_rule_line(
                     RuleEntry {
                         id: String::new(),
                         action,
-                        domain: Some(domain),
-                        ip_cidr: None,
-                        port: None,
-                        protocol: None,
-                        app: None,
+                        domain_keyword: Some(value.trim().to_ascii_lowercase()),
+                        ..RuleEntry::default()
                     },
                 );
             } else {
                 report.skipped_other_count += 1;
-                push_unique_warning(
-                    &mut report.warnings,
-                    format!(
-                        "DOMAIN-KEYWORD,{value} не имеет точного домена (подстрочный поиск не поддерживается в суффиксных правилах)"
-                    ),
-                );
             }
         }
         "IP-CIDR" | "IP-CIDR6" => {
@@ -334,11 +338,8 @@ fn process_clash_rule_line(
                     RuleEntry {
                         id: String::new(),
                         action,
-                        domain: None,
                         ip_cidr: Some(value.to_owned()),
-                        port: None,
-                        protocol: None,
-                        app: None,
+                        ..RuleEntry::default()
                     },
                 );
             } else {
@@ -360,11 +361,8 @@ fn process_clash_rule_line(
                     RuleEntry {
                         id: String::new(),
                         action,
-                        domain: None,
-                        ip_cidr: None,
                         port: Some(port),
-                        protocol: None,
-                        app: None,
+                        ..RuleEntry::default()
                     },
                 );
             } else {
@@ -381,11 +379,8 @@ fn process_clash_rule_line(
                     RuleEntry {
                         id: String::new(),
                         action,
-                        domain: None,
-                        ip_cidr: None,
-                        port: None,
                         protocol: Some(proto),
-                        app: None,
+                        ..RuleEntry::default()
                     },
                 );
             } else {
@@ -393,7 +388,7 @@ fn process_clash_rule_line(
             }
         }
         "PROCESS-NAME" => {
-            if options.include_process_rules && options.proxy_action == RuleAction::Mihomo {
+            if options.include_process_rules {
                 let proc_name = value.trim();
                 if !proc_name.is_empty() {
                     push_rule(
@@ -403,11 +398,8 @@ fn process_clash_rule_line(
                         RuleEntry {
                             id: String::new(),
                             action,
-                            domain: None,
-                            ip_cidr: None,
-                            port: None,
-                            protocol: None,
                             app: Some(proc_name.to_owned()),
+                            ..RuleEntry::default()
                         },
                     );
                 }
@@ -432,20 +424,29 @@ fn process_clash_rule_line(
                         RuleEntry {
                             id: String::new(),
                             action,
-                            domain: None,
                             ip_cidr: Some(cidr.to_owned()),
-                            port: None,
-                            protocol: None,
-                            app: None,
+                            ..RuleEntry::default()
                         },
                     );
                 }
+            } else if !crate::builtin_geoip_cidrs(&tag).is_empty() {
+                push_rule(
+                    report,
+                    seen,
+                    seq,
+                    RuleEntry {
+                        id: String::new(),
+                        action,
+                        geoip: Some(tag),
+                        ..RuleEntry::default()
+                    },
+                );
             } else {
                 report.skipped_other_count += 1;
                 push_unique_warning(
                     &mut report.warnings,
                     format!(
-                        "GEOIP,{value} пропущено: GeoIP-база не встроена в Zapret2 (доменные суффиксы вроде .ru/.рф переносятся напрямую)"
+                        "GEOIP,{value} пропущено: GeoIP-база не встроена (поддерживаются lan, telegram, discord, cloudflare)"
                     ),
                 );
             }
@@ -462,13 +463,22 @@ fn process_clash_rule_line(
                             id: String::new(),
                             action,
                             domain: Some(dom.to_owned()),
-                            ip_cidr: None,
-                            port: None,
-                            protocol: None,
-                            app: None,
+                            ..RuleEntry::default()
                         },
                     );
                 }
+            } else if !crate::builtin_geosite_domains(value).is_empty() {
+                push_rule(
+                    report,
+                    seen,
+                    seq,
+                    RuleEntry {
+                        id: String::new(),
+                        action,
+                        geosite: Some(value.trim().to_ascii_lowercase()),
+                        ..RuleEntry::default()
+                    },
+                );
             } else {
                 report.skipped_other_count += 1;
                 push_unique_warning(
@@ -489,10 +499,7 @@ fn process_clash_rule_line(
                             id: String::new(),
                             action,
                             domain: Some(dom.to_owned()),
-                            ip_cidr: None,
-                            port: None,
-                            protocol: None,
-                            app: None,
+                            ..RuleEntry::default()
                         },
                     );
                 }
@@ -529,11 +536,8 @@ fn process_payload_item(
             RuleEntry {
                 id: String::new(),
                 action,
-                domain: None,
                 ip_cidr: Some(cleaned.to_owned()),
-                port: None,
-                protocol: None,
-                app: None,
+                ..RuleEntry::default()
             },
         );
         return;
@@ -552,10 +556,7 @@ fn process_payload_item(
                 id: String::new(),
                 action,
                 domain: Some(domain),
-                ip_cidr: None,
-                port: None,
-                protocol: None,
-                app: None,
+                ..RuleEntry::default()
             },
         );
     } else {
@@ -649,10 +650,14 @@ fn push_rule(
     }
     let key = RuleDedupeKey {
         domain: entry.domain.clone(),
+        domain_exact: entry.domain_exact.clone(),
+        domain_keyword: entry.domain_keyword.clone(),
         ip_cidr: entry.ip_cidr.clone(),
         port: entry.port,
         protocol: entry.protocol.clone(),
         app: entry.app.clone(),
+        geosite: entry.geosite.clone(),
+        geoip: entry.geoip.clone(),
     };
     if !seen.insert(key) {
         report.deduplicated_count += 1;

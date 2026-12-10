@@ -20,7 +20,9 @@ pub use adapter::{
     CaptureSession, CapturedPacket, DEFAULT_CAPTURE_FILTER, NexusEngineAdapter, PacketAddress,
     PacketTransport,
 };
-pub use conntrack::{Conntrack, FLOW_IDLE_TTL, FlowKey, FlowState, MAX_TRACKED_FLOWS};
+pub use conntrack::{
+    Conntrack, FLOW_IDLE_TTL, FlowKey, FlowState, MAX_TRACKED_FLOWS, TrackedFlowSnapshot,
+};
 pub use desync::{
     DesyncOutput, DesyncStrategy, FoolingMode, NativeQuicMethod, NativeTlsMethod,
     NativeVoiceMethod, apply_desync,
@@ -35,8 +37,8 @@ pub use packet::{
     rebuild_tcp_segment, rebuild_udp_datagram, recompute_checksums, tcp_flags, verify_checksums,
 };
 pub use pipeline::{
-    EnginePolicy, EngineStats, EngineStatsSnapshot, NoopProcessResolver, PacketPipeline,
-    PacketVerdict, ProcessResolver,
+    ActiveConnectionSnapshot, EnginePolicy, EngineStats, EngineStatsSnapshot, NoopProcessResolver,
+    PacketPipeline, PacketVerdict, ProcessResolver,
 };
 pub use quic::{
     QuicInitialKeys, build_valid_quic_initial, cached_quic_4pda_1250, cached_quic_5ka_1250,

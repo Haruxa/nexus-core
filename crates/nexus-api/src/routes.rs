@@ -54,6 +54,11 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/v1/status", get(get_status))
         .route("/v1/backends", get(get_backends))
         .route("/v1/engine/status", get(get_engine_status))
+        .route(
+            "/v1/engine/connections",
+            get(get_engine_connections).delete(delete_engine_connections),
+        )
+        .route("/v1/engine/auto-select", post(post_engine_auto_select))
         .route("/v1/engine/strategy", post(post_engine_strategy))
         .route("/v1/engine/sync-driver", post(post_engine_sync_driver))
         .route("/v1/config", get(get_config).put(put_config))
@@ -64,6 +69,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/v1/doctor/run", post(post_doctor_run))
         .route("/v1/health", get(get_health))
         .route("/v1/health/probe", post(post_health_probe))
+        .route("/v1/health/benchmark", post(post_health_benchmark))
         .route("/v1/rules/explain", post(post_rules_explain))
         .route("/v1/rules/import-clash", post(post_rules_import_clash))
         .route("/v1/hybrid/validate", post(post_hybrid_validate))
@@ -387,12 +393,16 @@ async fn post_config_plan(
         Err(err) => return error_response(&err, req_id),
     };
     let current = state.active_config.read().await.clone();
-    let reload_scope = state
-        .registry
-        .get(BackendId::Zapret2)
-        .map_or(ReloadScope::RestartRequired, |b| {
-            b.capabilities().reload_scope
-        });
+    let active_backend = state.supervisor.snapshot().await.active_backend;
+    let reload_scope = match active_backend {
+        Some(BackendId::Zapret2) => state
+            .registry
+            .get(BackendId::Zapret2)
+            .map_or(ReloadScope::RestartRequired, |b| {
+                b.capabilities().reload_scope
+            }),
+        _ => state.native_engine.capabilities().reload_scope,
+    };
     match plan_config_diff(&current, &proposed, reload_scope) {
         Ok(plan) => Json(plan).into_response(),
         Err(err) => error_response(&err, req_id),
@@ -471,6 +481,74 @@ async fn post_health_probe(State(state): State<ApiState>, headers: HeaderMap) ->
         )
         .await;
     Json(json!({ "services": observations })).into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkSiteResult {
+    service_id: String,
+    host: String,
+    state: ServiceHealthState,
+    rtt_ms: Option<u64>,
+    evidence: String,
+}
+
+async fn probe_benchmark_site(service_id: &str, host_port: &str) -> BenchmarkSiteResult {
+    let started = Instant::now();
+    let obs = probe_tcp_service(service_id, host_port).await;
+    let rtt_ms = if obs.state == ServiceHealthState::Healthy {
+        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    } else {
+        None
+    };
+    BenchmarkSiteResult {
+        service_id: obs.service_id,
+        host: host_port.split(':').next().unwrap_or(host_port).to_string(),
+        state: obs.state,
+        rtt_ms,
+        evidence: obs.evidence.unwrap_or_default(),
+    }
+}
+
+async fn post_health_benchmark(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+
+    let targets: [(&str, &str); 6] = [
+        ("YouTube", "youtube.com:443"),
+        ("Discord", "discord.com:443"),
+        ("Telegram", "t.me:443"),
+        ("Roblox", "roblox.com:443"),
+        ("Twitch", "twitch.tv:443"),
+        ("Cloudflare", "cloudflare.com:443"),
+    ];
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for (name, addr) in targets {
+        handles.push(tokio::spawn(async move {
+            probe_benchmark_site(name, addr).await
+        }));
+    }
+
+    let mut results = Vec::with_capacity(targets.len());
+    for (idx, handle) in handles.into_iter().enumerate() {
+        match handle.await {
+            Ok(res) => results.push(res),
+            Err(err) => {
+                let (name, addr) = targets[idx];
+                results.push(BenchmarkSiteResult {
+                    service_id: name.to_string(),
+                    host: addr.split(':').next().unwrap_or(addr).to_string(),
+                    state: ServiceHealthState::Unavailable,
+                    rtt_ms: None,
+                    evidence: format!("probe task failed: {err}"),
+                });
+            }
+        }
+    }
+
+    Json(json!({ "results": results })).into_response()
 }
 
 async fn probe_tcp_service(service_id: &str, host_port: &str) -> ServiceHealthObservation {
@@ -621,10 +699,7 @@ async fn post_lab_replay(State(state): State<ApiState>, headers: HeaderMap) -> R
         return error_response(&err, req_id);
     }
     let cfg = state.active_config.read().await.clone();
-    let caps = state
-        .registry
-        .get(BackendId::Zapret2)
-        .map(|b| b.capabilities());
+    let caps = Some(state.native_engine.capabilities());
     let engine = match RuleEngine::compile(&cfg.config.rules, caps.as_ref()) {
         Ok(e) => e,
         Err(err) => return error_response(&err, req_id),
@@ -685,10 +760,15 @@ async fn post_gaming_preview(
     if let Err(err) = verify_request_auth(&headers, &state.token) {
         return error_response(&err, req_id);
     }
-    let caps = state
-        .registry
-        .get(BackendId::Zapret2)
-        .map_or_else(default_zapret2_caps, |b| b.capabilities());
+    let active_backend = state.supervisor.snapshot().await.active_backend;
+    let caps = if active_backend == Some(BackendId::NexusEngine) {
+        state.native_engine.capabilities()
+    } else {
+        state
+            .registry
+            .get(BackendId::Zapret2)
+            .map_or_else(default_zapret2_caps, |b| b.capabilities())
+    };
     Json(compile_gaming_guard(&cfg, &caps)).into_response()
 }
 
@@ -1076,10 +1156,7 @@ async fn post_rules_explain(
         return error_response(&err, req_id);
     }
     let cfg = state.active_config.read().await.clone();
-    let caps = state
-        .registry
-        .get(BackendId::Zapret2)
-        .map(|b| b.capabilities());
+    let caps = Some(state.native_engine.capabilities());
     match RuleEngine::compile(&cfg.config.rules, caps.as_ref()) {
         Ok(engine) => Json(engine.explain(&flow)).into_response(),
         Err(err) => error_response(&err, req_id),
@@ -1731,6 +1808,181 @@ async fn post_engine_strategy(
         )
         .await;
     Json(build_engine_status_json(&state)).into_response()
+}
+
+async fn get_engine_connections(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+    let connections = state.native_engine.pipeline().active_connections(200);
+    let total_flows = state.native_engine.stats_snapshot().active_flows;
+    let snap = state.supervisor.snapshot().await;
+    Json(json!({
+        "connections": connections,
+        "total_flows": total_flows,
+        "engine_running": snap.active_backend == Some(BackendId::NexusEngine)
+    }))
+    .into_response()
+}
+
+async fn delete_engine_connections(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+    state.native_engine.pipeline().clear_conntrack();
+    Json(json!({ "cleared": true })).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoSelectRequest {
+    #[serde(default)]
+    force_all: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AutoSelectCandidate {
+    preset_id: String,
+    name: String,
+    healthy_count: usize,
+    total_count: usize,
+    avg_rtt_ms: Option<u64>,
+}
+
+async fn probe_preset_score(targets: &[(&'static str, &'static str)]) -> (usize, Option<u64>) {
+    let mut handles = Vec::with_capacity(targets.len());
+    for &(name, addr) in targets {
+        handles.push(tokio::spawn(async move {
+            probe_benchmark_site(name, addr).await
+        }));
+    }
+    let mut ok = 0usize;
+    let mut sum_rtt = 0u64;
+    for handle in handles {
+        if let Ok(res) = handle.await
+            && res.state == ServiceHealthState::Healthy
+        {
+            ok += 1;
+            if let Some(ms) = res.rtt_ms {
+                sum_rtt = sum_rtt.saturating_add(ms);
+            }
+        }
+    }
+    let avg = if ok > 0 {
+        Some(sum_rtt / u64::try_from(ok).unwrap_or(1))
+    } else {
+        None
+    };
+    (ok, avg)
+}
+
+async fn post_engine_auto_select(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    payload: Option<Json<AutoSelectRequest>>,
+) -> Response {
+    let req_id = new_request_id();
+    if let Err(err) = verify_request_auth(&headers, &state.token) {
+        return error_response(&err, req_id);
+    }
+
+    let force_all = payload.is_some_and(|Json(b)| b.force_all);
+    let prev_strategy = state.native_engine.current_strategy();
+    let previous_preset = if prev_strategy.preset_id.trim().is_empty() {
+        "balanced".to_string()
+    } else {
+        prev_strategy.preset_id.clone()
+    };
+    let current_sni = validate_masquerade_sni(&prev_strategy.fake_sni)
+        .unwrap_or_else(|_| "vkplay.ru".to_string());
+
+    let core_targets: [(&str, &str); 3] = [
+        ("YouTube", "youtube.com:443"),
+        ("Discord", "discord.com:443"),
+        ("Roblox", "roblox.com:443"),
+    ];
+
+    let mut candidates = Vec::new();
+
+    if !force_all {
+        let (ok, avg) = probe_preset_score(&core_targets).await;
+        candidates.push(AutoSelectCandidate {
+            preset_id: previous_preset.clone(),
+            name: prev_strategy.name.clone(),
+            healthy_count: ok,
+            total_count: core_targets.len(),
+            avg_rtt_ms: avg,
+        });
+        if ok == core_targets.len() {
+            return Json(json!({
+                "selected_preset": previous_preset,
+                "previous_preset": previous_preset,
+                "changed": false,
+                "candidates": candidates,
+                "engine": build_engine_status_json(&state),
+            }))
+            .into_response();
+        }
+    }
+
+    let order = ["balanced", "ttl_bypass", "vkplay_mask", "aggressive_tspu"];
+    let mut best_id = previous_preset.clone();
+    let mut best_score: (usize, u64) = (0, u64::MAX);
+    candidates.clear();
+
+    for preset_id in order {
+        let mut strat = DesyncStrategy::preset(preset_id);
+        strat.fake_sni.clone_from(&current_sni);
+        let strat_name = strat.name.clone();
+        state.native_engine.set_strategy(strat);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (ok, avg) = probe_preset_score(&core_targets).await;
+        let rtt_key = avg.unwrap_or(u64::MAX);
+        if ok > best_score.0 || (ok == best_score.0 && rtt_key < best_score.1) {
+            best_score = (ok, rtt_key);
+            best_id = preset_id.to_string();
+        }
+        candidates.push(AutoSelectCandidate {
+            preset_id: preset_id.to_string(),
+            name: strat_name,
+            healthy_count: ok,
+            total_count: core_targets.len(),
+            avg_rtt_ms: avg,
+        });
+    }
+
+    let mut winner = DesyncStrategy::preset(&best_id);
+    winner.fake_sni = current_sni;
+    state.native_engine.set_strategy(winner);
+
+    let changed = best_id != previous_preset;
+    state
+        .push_log(
+            "INFO",
+            "engine",
+            format!(
+                "Автоподбор стратегий завершён: выбрана '{best_id}' ({}/{} OK, ср. {} мс)",
+                best_score.0,
+                core_targets.len(),
+                if best_score.1 == u64::MAX {
+                    0
+                } else {
+                    best_score.1
+                }
+            ),
+        )
+        .await;
+
+    Json(json!({
+        "selected_preset": best_id,
+        "previous_preset": previous_preset,
+        "changed": changed,
+        "candidates": candidates,
+        "engine": build_engine_status_json(&state),
+    }))
+    .into_response()
 }
 
 async fn post_engine_sync_driver(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2645,5 +2897,33 @@ mod tests {
             Err(e) => panic!("bad mask failed: {e}"),
         };
         assert_eq!(bad_mask.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Live connections inspector GET & DELETE contract
+        let conns = match client
+            .get(format!("{base}/v1/engine/connections"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("connections get failed: {e}"),
+        };
+        assert_eq!(conns.status(), StatusCode::OK);
+        let conns_json: serde_json::Value = match conns.json().await {
+            Ok(v) => v,
+            Err(e) => panic!("connections json failed: {e}"),
+        };
+        assert!(conns_json["connections"].is_array());
+
+        let conns_del = match client
+            .delete(format!("{base}/v1/engine/connections"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => panic!("connections del failed: {e}"),
+        };
+        assert_eq!(conns_del.status(), StatusCode::OK);
     }
 }

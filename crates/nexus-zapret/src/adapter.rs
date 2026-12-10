@@ -388,11 +388,8 @@ mod tests {
         cfg.rules.entries.push(RuleEntry {
             id: "game-app".to_string(),
             action: RuleAction::Zapret2,
-            domain: None,
-            ip_cidr: None,
-            port: None,
-            protocol: None,
             app: Some("game.exe".to_string()),
+            ..RuleEntry::default()
         });
         let snap = match ConfigSnapshot::try_new(1, cfg) {
             Ok(s) => s,
