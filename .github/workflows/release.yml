@@ -49,4 +49,5 @@ jobs:
             release-assets/NexusCore-windows-x64.exe
             release-assets/nexusctl-windows-x64.exe
             release-assets/SHA256SUMS.txt
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
