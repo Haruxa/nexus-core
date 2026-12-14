@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::inspect::{L7Inspect, build_tls_client_hello, inspect_tcp_payload, inspect_udp_payload};
+use crate::inspect::{
+    L7Inspect, build_padded_tls_client_hello, inspect_tcp_payload, inspect_udp_payload,
+};
 use crate::packet::{
     ParsedPacket, TransportProto, rebuild_tcp_segment, rebuild_udp_datagram, tcp_flags,
 };
@@ -22,7 +24,9 @@ pub enum FoolingMode {
     BadChecksum,
     /// Low IP TTL / Hop Limit so the decoy expires after passing the ISP DPI box.
     LowTtl(u8),
-    /// Shifted TCP sequence number (`seq - 65536`) outside the server's receive window.
+    /// Automatically derives safe decoy TTL from inbound TCP SYN-ACK hop count (`zapret2 autottl`).
+    AutoTtl,
+    /// Shifted TCP sequence number (`seq - 10000`) outside the server's receive window.
     BadSeq,
 }
 
@@ -64,6 +68,9 @@ pub enum NativeVoiceMethod {
     DualBurst1200,
     /// Pure Low-TTL (`ttl=5..6`) whitelisted decoys (expire past ISP TSPU before reaching Cloudflare/Discord).
     LowTtlMixed,
+    /// Auto-calibrated staggered TTL (`auto_ttl-1..auto_ttl+1`) + `BadSum` fallback decoys so
+    /// voice bypass survives ISP hop changes without ever hitting Discord's voice DDoS filter.
+    AutoTtlSweep,
     /// Pure corrupted UDP checksum (`badsum`) whitelisted decoys (TSPU inspects, remote NIC drops cleanly).
     BadSum1200,
     Disabled,
@@ -128,14 +135,14 @@ impl Default for DesyncStrategy {
     fn default() -> Self {
         Self {
             preset_id: "balanced".to_string(),
-            name: "Universal".to_string(),
-            tls_method: NativeTlsMethod::FakeSeqMultisplit,
+            name: "Universal · AutoTTL".to_string(),
+            tls_method: NativeTlsMethod::FakeTlsDisorder,
             quic_method: NativeQuicMethod::DropFallbackTcp,
-            voice_method: NativeVoiceMethod::LowTtlMixed,
-            fooling: FoolingMode::LowTtl(5),
+            voice_method: NativeVoiceMethod::AutoTtlSweep,
+            fooling: FoolingMode::AutoTtl,
             fake_repeats: default_repeats(),
             split_pos: 2,
-            seqovl: 80,
+            seqovl: 0,
             fake_sni: default_fake_sni(),
             discord_voice_desync: true,
         }
@@ -143,50 +150,50 @@ impl Default for DesyncStrategy {
 }
 
 impl DesyncStrategy {
-    /// Four core high-coverage presets all built on proven `FakeSeqMultisplit` + `DropFallbackTcp`:
-    /// - `balanced`: LowTtl(5) + seqovl=80 + LowTtlMixed (proven on YouTube, Discord, Voice & Screen Share)
-    /// - `vkplay_mask`: LowTtl(6) + pos=1 + seqovl=128 (full `fake_sni` TLS ClientHello in seqovl) + LowTtlMixed
-    /// - `ttl_bypass`: LowTtl(5) + pos=1 + seqovl=64 + repeats=8 + LowTtlMixed (exact working TTL config)
-    /// - `aggressive_tspu`: BadSeq (for ISPs filtering LowTTL) + seqovl=80 + RuWhitelist1250
+    /// Four genuinely orthogonal DPI-bypass presets covering all major ISP/TSPU behaviors:
+    /// - `balanced`: `FakeTlsDisorder` + `AutoTtl` (no `seqovl`) + `AutoTtlSweep` UDP Voice
+    /// - `vkplay_mask`: `FakeTlsDisorder` + `BadChecksum` (100% hop-independent) + `BadSum1200` UDP Voice
+    /// - `ttl_bypass`: `FakeSeqMultisplit` + `AutoTtl` + padded 517B TLS 1.3 `seqovl=256` + `AutoTtlSweep`
+    /// - `aggressive_tspu`: `FakeTlsDisorder` + `BadSeq(-10000)` + `DualBurst1200` (for ISPs filtering both LowTTL & BadSum)
     #[must_use]
     pub fn preset(preset_id: &str) -> Self {
         match preset_id {
             "vkplay_mask" | "voice_turbo" | "sni_shield" => Self {
                 preset_id: "vkplay_mask".to_string(),
-                name: "VK Play Shield".to_string(),
-                tls_method: NativeTlsMethod::FakeSeqMultisplit,
+                name: "BadSum Shield".to_string(),
+                tls_method: NativeTlsMethod::FakeTlsDisorder,
                 quic_method: NativeQuicMethod::DropFallbackTcp,
-                voice_method: NativeVoiceMethod::LowTtlMixed,
-                fooling: FoolingMode::LowTtl(6),
-                fake_repeats: 8,
+                voice_method: NativeVoiceMethod::BadSum1200,
+                fooling: FoolingMode::BadChecksum,
+                fake_repeats: 6,
                 split_pos: 1,
-                seqovl: 128,
+                seqovl: 0,
                 fake_sni: "vkplay.ru".to_string(),
                 discord_voice_desync: true,
             },
             "ttl_bypass" => Self {
                 preset_id: "ttl_bypass".to_string(),
-                name: "TTL Bypass".to_string(),
+                name: "SeqOvl · AutoTTL".to_string(),
                 tls_method: NativeTlsMethod::FakeSeqMultisplit,
                 quic_method: NativeQuicMethod::DropFallbackTcp,
-                voice_method: NativeVoiceMethod::LowTtlMixed,
-                fooling: FoolingMode::LowTtl(5),
-                fake_repeats: 8,
+                voice_method: NativeVoiceMethod::AutoTtlSweep,
+                fooling: FoolingMode::AutoTtl,
+                fake_repeats: 6,
                 split_pos: 1,
-                seqovl: 64,
+                seqovl: 256,
                 fake_sni: "vkplay.ru".to_string(),
                 discord_voice_desync: true,
             },
             "aggressive_tspu" | "fake_tls_auto" | "badseq_alt" => Self {
                 preset_id: "aggressive_tspu".to_string(),
-                name: "Heavy TSPU".to_string(),
-                tls_method: NativeTlsMethod::FakeSeqMultisplit,
+                name: "Heavy TSPU · BadSeq".to_string(),
+                tls_method: NativeTlsMethod::FakeTlsDisorder,
                 quic_method: NativeQuicMethod::DropFallbackTcp,
-                voice_method: NativeVoiceMethod::RuWhitelist1250,
+                voice_method: NativeVoiceMethod::DualBurst1200,
                 fooling: FoolingMode::BadSeq,
                 fake_repeats: 8,
                 split_pos: 2,
-                seqovl: 80,
+                seqovl: 0,
                 fake_sni: "vkplay.ru".to_string(),
                 discord_voice_desync: true,
             },
@@ -210,6 +217,17 @@ pub enum DesyncOutput {
 /// whenever the packet is not a targetable L7 handshake.
 #[must_use]
 pub fn apply_desync(raw: &[u8], parsed: &ParsedPacket, strategy: &DesyncStrategy) -> DesyncOutput {
+    apply_desync_with_ttl(raw, parsed, strategy, None)
+}
+
+/// Applies `strategy` using an optional `auto_ttl` calibrated from inbound TCP SYN-ACK hops.
+#[must_use]
+pub fn apply_desync_with_ttl(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    strategy: &DesyncStrategy,
+    auto_ttl: Option<u8>,
+) -> DesyncOutput {
     let payload = parsed.payload(raw);
     if payload.is_empty() {
         return DesyncOutput::PassThrough;
@@ -227,6 +245,7 @@ pub fn apply_desync(raw: &[u8], parsed: &ParsedPacket, strategy: &DesyncStrategy
                     tls.sni_len,
                     tls.midsld_offset,
                     strategy,
+                    auto_ttl,
                 ),
                 L7Inspect::HttpRequest(http) => apply_tcp_desync(
                     raw,
@@ -236,6 +255,7 @@ pub fn apply_desync(raw: &[u8], parsed: &ParsedPacket, strategy: &DesyncStrategy
                     Some(http.host_len),
                     Some(http.midsld_offset),
                     strategy,
+                    auto_ttl,
                 ),
                 L7Inspect::QuicInitial(_)
                 | L7Inspect::DiscordIpDiscovery
@@ -249,14 +269,14 @@ pub fn apply_desync(raw: &[u8], parsed: &ParsedPacket, strategy: &DesyncStrategy
                 NativeQuicMethod::Disabled => DesyncOutput::PassThrough,
                 NativeQuicMethod::DropFallbackTcp => DesyncOutput::Drop,
                 NativeQuicMethod::StandardFake | NativeQuicMethod::DualFakeUdplen => {
-                    apply_quic_desync(raw, parsed, payload, strategy)
+                    apply_quic_desync(raw, parsed, payload, strategy, auto_ttl)
                 }
             },
             L7Inspect::DiscordIpDiscovery | L7Inspect::StunBinding | L7Inspect::DtlsClientHello => {
                 if strategy.discord_voice_desync
                     && strategy.voice_method != NativeVoiceMethod::Disabled
                 {
-                    apply_voice_udp_desync(raw, parsed, payload, strategy)
+                    apply_voice_udp_desync(raw, parsed, payload, strategy, auto_ttl)
                 } else {
                     DesyncOutput::PassThrough
                 }
@@ -268,6 +288,7 @@ pub fn apply_desync(raw: &[u8], parsed: &ParsedPacket, strategy: &DesyncStrategy
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_tcp_desync(
     raw: &[u8],
     parsed: &ParsedPacket,
@@ -276,6 +297,7 @@ fn apply_tcp_desync(
     host_len: Option<usize>,
     midsld_offset: Option<usize>,
     strategy: &DesyncStrategy,
+    auto_ttl: Option<u8>,
 ) -> DesyncOutput {
     if payload.len() < 4 {
         return DesyncOutput::PassThrough;
@@ -320,7 +342,15 @@ fn apply_tcp_desync(
             }
         }
         NativeTlsMethod::FakeTls => {
-            push_fake_tcp_decoys(&mut out, raw, parsed, strategy, repeats, &mut ip_id_delta);
+            push_fake_tcp_decoys(
+                &mut out,
+                raw,
+                parsed,
+                strategy,
+                repeats,
+                auto_ttl,
+                &mut ip_id_delta,
+            );
             // Emit original real packet untouched (recomputed cleanly).
             let Some(real) = rebuild_tcp_segment(
                 raw,
@@ -337,8 +367,16 @@ fn apply_tcp_desync(
             out.push(real);
         }
         NativeTlsMethod::FakeTlsDisorder => {
-            // Flowseal FAKE TLS AUTO style: decoy TLS ClientHellos + reverse 2-segment disorder at midsld
-            push_fake_tcp_decoys(&mut out, raw, parsed, strategy, repeats, &mut ip_id_delta);
+            // Flowseal FAKE TLS AUTO style: realistic 517B decoy TLS 1.3 ClientHellos + reverse 2-segment disorder at midsld
+            push_fake_tcp_decoys(
+                &mut out,
+                raw,
+                parsed,
+                strategy,
+                repeats,
+                auto_ttl,
+                &mut ip_id_delta,
+            );
             let fast_points: Vec<usize> = match midsld_offset {
                 Some(mid) if mid > 0 && mid < payload.len() => vec![mid],
                 _ => split_points.iter().copied().take(1).collect(),
@@ -356,9 +394,17 @@ fn apply_tcp_desync(
             }
         }
         NativeTlsMethod::FakeSeqMultisplit => {
-            push_fake_tcp_decoys(&mut out, raw, parsed, strategy, repeats, &mut ip_id_delta);
+            push_fake_tcp_decoys(
+                &mut out,
+                raw,
+                parsed,
+                strategy,
+                repeats,
+                auto_ttl,
+                &mut ip_id_delta,
+            );
 
-            // Optional SeqOvl: emit overlapping whitelisted TLS ClientHello pattern bytes starting
+            // Optional SeqOvl: emit overlapping whitelisted TLS 1.3 ClientHello pattern bytes starting
             // at `seq - ovl` before first split (Flowseal `seqovl_pattern=tls_4pda` equivalent).
             let ovl = usize::from(strategy.seqovl).min(payload.len().saturating_sub(1));
             if ovl > 0 {
@@ -367,7 +413,7 @@ fn apply_tcp_desync(
                     .copied()
                     .unwrap_or(1)
                     .min(payload.len());
-                let pattern = build_tls_client_hello(&strategy.fake_sni);
+                let pattern = build_padded_tls_client_hello(&strategy.fake_sni, ovl.max(517));
                 let mut ovl_payload = Vec::with_capacity(ovl + first_end);
                 for idx in 0..ovl {
                     ovl_payload.push(
@@ -476,7 +522,7 @@ fn apply_tcp_desync(
             for (dst, &src) in fake_host.iter_mut().zip(replacement.iter()) {
                 *dst = src;
             }
-            let (ttl_ov, bad_csum, seq_delta) = fooling_params(strategy.fooling);
+            let (ttl_ov, bad_csum, seq_delta) = fooling_params(strategy.fooling, auto_ttl);
             if let Some(decoy) = rebuild_tcp_segment(
                 raw,
                 parsed,
@@ -532,12 +578,13 @@ fn apply_quic_desync(
     parsed: &ParsedPacket,
     payload: &[u8],
     strategy: &DesyncStrategy,
+    auto_ttl: Option<u8>,
 ) -> DesyncOutput {
     let mut out = Vec::with_capacity(14);
     let mut ip_id_delta = 1u16;
     let repeats = usize::from(strategy.fake_repeats.clamp(1, 12));
-    let (ttl_ov, bad_csum, _) = fooling_params(strategy.fooling);
-    let decoy_ttl = ttl_ov.or(Some(4)); // Always low-TTL or badsum for UDP decoys
+    let (ttl_ov, bad_csum, _) = fooling_params(strategy.fooling, auto_ttl);
+    let decoy_ttl = ttl_ov.or(Some(auto_ttl.unwrap_or(4).clamp(3, 10)));
 
     let fake_quic = cached_quic_for_sni(&strategy.fake_sni, 1250);
     for _ in 0..repeats {
@@ -578,6 +625,7 @@ pub(crate) fn apply_voice_udp_desync(
     parsed: &ParsedPacket,
     payload: &[u8],
     strategy: &DesyncStrategy,
+    auto_ttl: Option<u8>,
 ) -> DesyncOutput {
     let repeats = usize::from(strategy.fake_repeats.clamp(1, 12));
     let mut out = Vec::with_capacity(repeats + 5);
@@ -661,17 +709,54 @@ pub(crate) fn apply_voice_udp_desync(
         NativeVoiceMethod::LowTtlMixed => {
             // Pure Low-TTL decoys (`fake_sni` TTL=5 + `4pda.to` TTL=6) expire past ISP TSPU
             // and NEVER reach Cloudflare/Discord (`104.29.x.x`).
+            let base = auto_ttl.unwrap_or(5).clamp(3, 9);
             for _ in 0..repeats {
                 if let Some(pkt) =
-                    rebuild_udp_datagram(raw, parsed, Some(5), ip_id_delta, &custom_1250, false)
+                    rebuild_udp_datagram(raw, parsed, Some(base), ip_id_delta, &custom_1250, false)
                 {
                     ip_id_delta = ip_id_delta.wrapping_add(1);
                     out.push(pkt);
                 }
             }
             for _ in 0..2 {
+                if let Some(pkt) = rebuild_udp_datagram(
+                    raw,
+                    parsed,
+                    Some(base.saturating_add(1).min(10)),
+                    ip_id_delta,
+                    pda_1250,
+                    false,
+                ) {
+                    ip_id_delta = ip_id_delta.wrapping_add(1);
+                    out.push(pkt);
+                }
+            }
+        }
+        NativeVoiceMethod::AutoTtlSweep => {
+            // Staggered auto-calibrated TTL sweep (`base-1`, `base`, `base+1`) + 2× BadSum decoys:
+            // passes ISP TSPU regardless of ±1 hop drift AND survives ISPs that filter either LowTTL
+            // or BadSum, while never letting full-TTL valid-checksum decoys trigger Discord DDoS drops.
+            let base = auto_ttl.unwrap_or(5).clamp(3, 9);
+            let ttl_low = base.saturating_sub(1).max(3);
+            let ttl_high = base.saturating_add(1).min(10);
+            let sweep = [
+                (ttl_low, custom_1250.as_slice()),
+                (base, custom_1250.as_slice()),
+                (ttl_high, pda_1250),
+                (base, steam_1200),
+            ];
+            for idx in 0..repeats {
+                let (ttl, blob) = sweep[idx % sweep.len()];
                 if let Some(pkt) =
-                    rebuild_udp_datagram(raw, parsed, Some(6), ip_id_delta, pda_1250, false)
+                    rebuild_udp_datagram(raw, parsed, Some(ttl), ip_id_delta, blob, false)
+                {
+                    ip_id_delta = ip_id_delta.wrapping_add(1);
+                    out.push(pkt);
+                }
+            }
+            // Add 2× hop-independent BadSum decoys so TSPU still whitelists if LowTTL UDP is blocked.
+            for blob in [custom_1250.as_slice(), pyaterka_1250] {
+                if let Some(pkt) = rebuild_udp_datagram(raw, parsed, None, ip_id_delta, blob, true)
                 {
                     ip_id_delta = ip_id_delta.wrapping_add(1);
                     out.push(pkt);
@@ -748,10 +833,11 @@ fn push_fake_tcp_decoys(
     parsed: &ParsedPacket,
     strategy: &DesyncStrategy,
     repeats: usize,
+    auto_ttl: Option<u8>,
     ip_id_delta: &mut u16,
 ) {
-    let decoy_payload = build_tls_client_hello(&strategy.fake_sni);
-    let (ttl_ov, bad_csum, seq_delta) = fooling_params(strategy.fooling);
+    let decoy_payload = build_padded_tls_client_hello(&strategy.fake_sni, 517);
+    let (ttl_ov, bad_csum, seq_delta) = fooling_params(strategy.fooling, auto_ttl);
     for _ in 0..repeats {
         if let Some(pkt) = rebuild_tcp_segment(
             raw,
@@ -769,11 +855,12 @@ fn push_fake_tcp_decoys(
     }
 }
 
-fn fooling_params(mode: FoolingMode) -> (Option<u8>, bool, u32) {
+fn fooling_params(mode: FoolingMode, auto_ttl: Option<u8>) -> (Option<u8>, bool, u32) {
     match mode {
         FoolingMode::BadChecksum => (None, true, 0),
         FoolingMode::LowTtl(ttl) => (Some(ttl.clamp(1, 16)), false, 0),
-        FoolingMode::BadSeq => (None, false, 0u32.wrapping_sub(65_536)),
+        FoolingMode::AutoTtl => (Some(auto_ttl.unwrap_or(5).clamp(3, 10)), false, 0),
+        FoolingMode::BadSeq => (None, false, 0u32.wrapping_sub(10_000)),
     }
 }
 
@@ -859,6 +946,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+    use crate::inspect::build_tls_client_hello;
     use crate::packet::{
         build_ipv4_tcp_packet, build_ipv4_udp_packet, parse_packet, verify_checksums,
     };
@@ -1078,21 +1166,48 @@ mod tests {
             "real packet must keep valid checksum"
         );
 
-        // Verify LowTtlMixed keeps ALL decoys low-TTL (never reaching Cloudflare/Discord)
-        let ttl_strat = DesyncStrategy::preset("balanced");
-        let DesyncOutput::Emit(ttl_out) = apply_desync(&pkt, &parsed, &ttl_strat) else {
-            panic!("expected LowTtlMixed emit");
+        // Verify AutoTtlSweep emits staggered low-TTL decoys + 2× BadSum decoys + 1 valid real packet
+        let sweep_strat = DesyncStrategy::preset("balanced");
+        let DesyncOutput::Emit(sweep_out) =
+            apply_desync_with_ttl(&pkt, &parsed, &sweep_strat, Some(7))
+        else {
+            panic!("expected AutoTtlSweep emit");
         };
-        assert_eq!(ttl_out.len(), 9);
-        for decoy in &ttl_out[..8] {
+        assert_eq!(sweep_out.len(), 9); // 6 staggered AutoTTL (6/7/8) + 2 BadSum + 1 valid real
+        for decoy in &sweep_out[..6] {
             assert!(
-                decoy[8] <= 6,
-                "LowTtlMixed decoy TTL must expire before remote server"
+                (6..=8).contains(&decoy[8]),
+                "AutoTtlSweep decoy TTL must be calibrated around auto_ttl=7, got {}",
+                decoy[8]
+            );
+            assert!(verify_checksums(decoy));
+        }
+        for decoy in &sweep_out[6..8] {
+            assert!(
+                !verify_checksums(decoy),
+                "AutoTtlSweep fallback decoys must corrupt UDP checksum"
             );
         }
-        assert_eq!(ttl_out[8][8], 64, "real packet must preserve original TTL");
+        assert!(verify_checksums(&sweep_out[8]));
+        assert_eq!(
+            sweep_out[8][8], 64,
+            "real packet must preserve original TTL"
+        );
 
-        // Verify all 4 core presets return distinct IDs, mask with vkplay.ru, and enable Discord Voice desync
+        // Verify all 4 core presets are genuinely orthogonal (4 distinct strategies)
+        let p_bal = DesyncStrategy::preset("balanced");
+        let p_vkp = DesyncStrategy::preset("vkplay_mask");
+        let p_ttl = DesyncStrategy::preset("ttl_bypass");
+        let p_agg = DesyncStrategy::preset("aggressive_tspu");
+        assert_eq!(p_bal.fooling, FoolingMode::AutoTtl);
+        assert_eq!(p_bal.tls_method, NativeTlsMethod::FakeTlsDisorder);
+        assert_eq!(p_vkp.fooling, FoolingMode::BadChecksum);
+        assert_eq!(p_vkp.voice_method, NativeVoiceMethod::BadSum1200);
+        assert_eq!(p_ttl.tls_method, NativeTlsMethod::FakeSeqMultisplit);
+        assert_eq!(p_ttl.fooling, FoolingMode::AutoTtl);
+        assert_eq!(p_agg.fooling, FoolingMode::BadSeq);
+        assert_eq!(p_agg.voice_method, NativeVoiceMethod::DualBurst1200);
+
         let ids = ["balanced", "vkplay_mask", "ttl_bypass", "aggressive_tspu"];
         for id in ids {
             let p = DesyncStrategy::preset(id);

@@ -1,8 +1,9 @@
 //! Safe-Rust packet processing pipeline combining ProcessResolver, Conntrack, RuleEngine,
 //! DesyncStrategy, atomic hot-reloadable policy, and live telemetry counters.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,16 +13,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::conntrack::{Conntrack, FlowKey};
 use crate::desync::{
-    DesyncOutput, DesyncStrategy, NativeVoiceMethod, apply_desync, apply_tcp_continuation_split,
-    apply_voice_udp_desync,
+    DesyncOutput, DesyncStrategy, NativeVoiceMethod, apply_desync_with_ttl,
+    apply_tcp_continuation_split, apply_voice_udp_desync,
 };
 use crate::inspect::{L7Inspect, inspect_tcp_payload, inspect_udp_payload};
 use crate::packet::{TransportProto, parse_packet, tcp_flags};
 
 const VOICE_KEEPALIVE_COOLDOWN: Duration = Duration::from_secs(3);
+const MAX_AUTO_TTL_ENTRIES: usize = 2048;
 
 const fn is_voice_or_game_udp_port(dst_port: u16) -> bool {
-    dst_port == 3478 || (dst_port >= 19294 && dst_port <= 19344) || dst_port >= 49152
+    dst_port == 3478 || (dst_port >= 19200 && dst_port <= 19400) || dst_port >= 49152
+}
+
+/// Estimates total IP hops from a received server TTL using standard OS initial TTLs (64/128/255),
+/// matching `bol-van/zapret2` `autottl`.
+#[must_use]
+pub const fn estimate_hops_from_incoming_ttl(incoming_ttl: u8) -> Option<u8> {
+    if incoming_ttl == 0 {
+        return None;
+    }
+    let initial = if incoming_ttl <= 64 {
+        64u8
+    } else if incoming_ttl <= 128 {
+        128u8
+    } else {
+        255u8
+    };
+    let hops = initial.saturating_sub(incoming_ttl);
+    if hops < 2 { None } else { Some(hops) }
+}
+
+/// Derives a safe decoy TTL (`3..=10`) that passes ISP TSPU while expiring before the server.
+#[must_use]
+pub const fn safe_decoy_ttl_from_hops(hops: u8) -> u8 {
+    let delta = if hops >= 10 { 3 } else { 2 };
+    let candidate = hops.saturating_sub(delta);
+    if candidate < 3 {
+        3
+    } else if candidate > 10 {
+        10
+    } else {
+        candidate
+    }
 }
 
 /// Platform-injectable process resolver mapping an outbound local socket to its executable basename
@@ -173,11 +207,13 @@ impl CompiledPolicy {
     }
 }
 
-/// Thread-safe, zero-`unsafe` packet processing core with atomic policy hot-reload.
+/// Thread-safe, zero-`unsafe` packet processing core with atomic policy hot-reload and AutoTTL.
 #[derive(Debug)]
 pub struct PacketPipeline {
     policy: RwLock<Arc<CompiledPolicy>>,
     conntrack: Mutex<Conntrack>,
+    auto_ttl_hops: Mutex<HashMap<IpAddr, u8>>,
+    default_remote_hops: AtomicU8,
     process_resolver: Arc<dyn ProcessResolver>,
     stats: Arc<EngineStats>,
 }
@@ -188,8 +224,58 @@ impl PacketPipeline {
         Self {
             policy: RwLock::new(Arc::new(CompiledPolicy::from_policy(policy))),
             conntrack: Mutex::new(Conntrack::default()),
+            auto_ttl_hops: Mutex::new(HashMap::with_capacity(128)),
+            default_remote_hops: AtomicU8::new(0),
             process_resolver,
             stats: Arc::new(EngineStats::default()),
+        }
+    }
+
+    /// Observes an inbound TCP SYN-ACK packet (never modified) to calibrate AutoTTL hop distance
+    /// for the remote server IP and rolling internet default (used for UDP voice destinations).
+    pub fn observe_inbound_syn_ack(&self, raw: &[u8]) {
+        let Some(parsed) = parse_packet(raw) else {
+            return;
+        };
+        if parsed.proto != TransportProto::Tcp {
+            return;
+        }
+        let syn_ack = tcp_flags::SYN | tcp_flags::ACK;
+        if (parsed.tcp_flags & syn_ack) != syn_ack {
+            return;
+        }
+        let Some(hops) = estimate_hops_from_incoming_ttl(parsed.ttl) else {
+            return;
+        };
+        if let Ok(mut map) = self.auto_ttl_hops.lock() {
+            if map.len() >= MAX_AUTO_TTL_ENTRIES {
+                map.clear();
+            }
+            map.insert(parsed.src_ip, hops);
+        }
+        // Smooth rolling hop estimate for UDP destinations (e.g. Discord Voice `104.29.x.x`)
+        let prev = self.default_remote_hops.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            hops
+        } else {
+            ((u16::from(prev) + u16::from(hops)) / 2) as u8
+        };
+        self.default_remote_hops.store(next, Ordering::Relaxed);
+    }
+
+    /// Returns the calibrated AutoTTL decoy TTL (`3..=10`) for `dst_ip`, or `None` if unmeasured.
+    #[must_use]
+    pub fn suggested_auto_ttl(&self, dst_ip: IpAddr) -> Option<u8> {
+        if let Ok(map) = self.auto_ttl_hops.lock()
+            && let Some(&hops) = map.get(&dst_ip)
+        {
+            return Some(safe_decoy_ttl_from_hops(hops));
+        }
+        let default_hops = self.default_remote_hops.load(Ordering::Relaxed);
+        if default_hops >= 2 {
+            Some(safe_decoy_ttl_from_hops(default_hops))
+        } else {
+            None
         }
     }
 
@@ -523,6 +609,17 @@ impl PacketPipeline {
         }
 
         if !should_desync || (matches!(l7, L7Inspect::Unknown) && !is_voice_initial_raw) {
+            // Fast-path non-voice/non-rule game UDP streams after packet #2 so live games
+            // (e.g. CS2/Valorant on arbitrary ports >= 1024) incur zero per-packet L7 overhead.
+            if parsed.proto == TransportProto::Udp
+                && matches!(l7, L7Inspect::Unknown)
+                && !is_voice_or_game_udp_port(parsed.dst_port)
+                && data_packets_seen >= 2
+                && let Ok(mut ct) = self.conntrack.lock()
+            {
+                let st = ct.touch(key, now);
+                st.desynced = true;
+            }
             self.stats.packets_direct.fetch_add(1, Ordering::Relaxed);
             return PacketVerdict::ForwardOriginal;
         }
@@ -538,10 +635,11 @@ impl PacketPipeline {
             return PacketVerdict::ForwardOriginal;
         }
 
+        let auto_ttl = self.suggested_auto_ttl(parsed.dst_ip);
         let desync_out = if is_voice_initial_raw {
-            apply_voice_udp_desync(raw, &parsed, payload, &policy.strategy)
+            apply_voice_udp_desync(raw, &parsed, payload, &policy.strategy, auto_ttl)
         } else {
-            apply_desync(raw, &parsed, &policy.strategy)
+            apply_desync_with_ttl(raw, &parsed, &policy.strategy, auto_ttl)
         };
 
         match desync_out {
@@ -942,5 +1040,77 @@ mod tests {
             pipe.process_outbound(&raknet_high),
             PacketVerdict::Inject(_)
         ));
+    }
+
+    #[test]
+    fn autottl_calibrates_from_inbound_syn_ack_and_catches_discord_voice_on_any_udp_port() {
+        use crate::inspect::build_discord_ip_discovery_payload;
+        use crate::packet::build_ipv4_udp_packet;
+
+        let pipe = PacketPipeline::new(EnginePolicy::default(), Arc::new(NoopProcessResolver));
+        let client_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let discord_tcp = Ipv4Addr::new(162, 159, 135, 232);
+        let discord_voice = Ipv4Addr::new(104, 29, 134, 114);
+
+        // Inbound SYN-ACK from discord_tcp with TTL=53 (Linux initial 64 -> 11 hops -> safe TTL 8)
+        let syn_ack = build_ipv4_tcp_packet(
+            discord_tcp,
+            client_ip,
+            443,
+            51234,
+            9000,
+            1001,
+            tcp_flags::SYN | tcp_flags::ACK,
+            53,
+            &[],
+        );
+        pipe.observe_inbound_syn_ack(&syn_ack);
+        assert_eq!(pipe.suggested_auto_ttl(IpAddr::V4(discord_tcp)), Some(8));
+        // Rolling default also calibrates UDP voice destination `104.29.134.114`
+        assert_eq!(pipe.suggested_auto_ttl(IpAddr::V4(discord_voice)), Some(8));
+
+        // Outbound TLS ClientHello to discord_tcp uses calibrated AutoTTL = 8 (not hardcoded 5!)
+        let hello = build_tls_client_hello("discord.com");
+        let tcp_hello = build_ipv4_tcp_packet(
+            client_ip,
+            discord_tcp,
+            51234,
+            443,
+            1001,
+            9001,
+            tcp_flags::PSH | tcp_flags::ACK,
+            128,
+            &hello,
+        );
+        match pipe.process_outbound(&tcp_hello) {
+            PacketVerdict::Inject(segs) => {
+                assert!(segs.len() >= 8);
+                assert_eq!(
+                    segs[0][8], 8,
+                    "AutoTTL fake TCP decoy must use calibrated TTL=8"
+                );
+                assert!(
+                    segs[0].len() >= 517,
+                    "fake TLS decoy must be realistic 517B+"
+                );
+            }
+            other => panic!("expected Inject, got {other:?}"),
+        }
+
+        // Discord Voice IP Discovery on non-standard UDP port 31415 (outside 19294..19344 & 49152+)
+        // MUST still be detected by L7 signature and desynced!
+        let disc_payload = build_discord_ip_discovery_payload(0x1234_5678);
+        let voice_pkt =
+            build_ipv4_udp_packet(client_ip, discord_voice, 55000, 31415, 128, &disc_payload);
+        match pipe.process_outbound(&voice_pkt) {
+            PacketVerdict::Inject(pkts) => {
+                assert!(pkts.len() >= 8);
+                assert!(
+                    (7..=9).contains(&pkts[0][8]),
+                    "AutoTtlSweep voice decoy should calibrate around TTL 8"
+                );
+            }
+            other => panic!("expected Inject for Discord Voice on port 31415, got {other:?}"),
+        }
     }
 }

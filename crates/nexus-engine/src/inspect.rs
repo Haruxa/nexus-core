@@ -338,7 +338,7 @@ pub fn compute_midsld_offset(host_offset: usize, host: &str) -> usize {
     host_offset + mid.min(bytes.len().saturating_sub(1))
 }
 
-/// Builds a synthetic valid TLS 1.2/1.3 ClientHello carrying `sni` (used in tests & FakeTls decoys).
+/// Builds a synthetic valid TLS 1.2/1.3 ClientHello carrying `sni` (used in tests & lightweight decoys).
 #[must_use]
 pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     let name_bytes = sni.as_bytes();
@@ -359,6 +359,100 @@ pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     hs_body.extend_from_slice(&[0xA5; 32]); // random
     hs_body.push(0x00); // session_id len = 0
     hs_body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]); // 2 TLS 1.3 cipher suites
+    hs_body.extend_from_slice(&[0x01, 0x00]); // compression methods: null
+    let ext_total = u16::try_from(ext.len()).unwrap_or(0);
+    hs_body.extend_from_slice(&ext_total.to_be_bytes());
+    hs_body.extend_from_slice(&ext);
+
+    let hs_len = hs_body.len();
+    let record_len = u16::try_from(4 + hs_len).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(5 + 4 + hs_len);
+    out.extend_from_slice(&[0x16, 0x03, 0x01]);
+    out.extend_from_slice(&record_len.to_be_bytes());
+    out.push(0x01); // ClientHello
+    out.push(((hs_len >> 16) & 0xFF) as u8);
+    out.push(((hs_len >> 8) & 0xFF) as u8);
+    out.push((hs_len & 0xFF) as u8);
+    out.extend_from_slice(&hs_body);
+    out
+}
+
+/// Builds a realistic browser-sized TLS 1.3 ClientHello (32B session ID, standard TLS 1.3/1.2
+/// cipher suites, SNI, ALPN `h2`/`http/1.1`, supported_groups, signature_algorithms,
+/// supported_versions, X25519 key_share, and RFC 7685 `padding` extension `0x0015`) padded
+/// cleanly to at least `target_len` bytes (e.g. 517 bytes, matching Chrome / Flowseal `tls_4pda`).
+#[must_use]
+pub fn build_padded_tls_client_hello(sni: &str, target_len: usize) -> Vec<u8> {
+    let name_bytes = sni.as_bytes();
+    let name_len = u16::try_from(name_bytes.len()).unwrap_or(0);
+    let sni_list_len = name_len.saturating_add(3);
+    let sni_ext_len = sni_list_len.saturating_add(2);
+
+    let mut ext = Vec::with_capacity(target_len);
+    // 1. server_name (0x0000)
+    ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext.extend_from_slice(&sni_ext_len.to_be_bytes());
+    ext.extend_from_slice(&sni_list_len.to_be_bytes());
+    ext.push(0x00);
+    ext.extend_from_slice(&name_len.to_be_bytes());
+    ext.extend_from_slice(name_bytes);
+
+    // 2. extended_master_secret (0x0017) + renegotiation_info (0xff01)
+    ext.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+    ext.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]);
+
+    // 3. supported_groups (0x000a): x25519, secp256r1, secp384r1
+    ext.extend_from_slice(&[
+        0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18,
+    ]);
+
+    // 4. ec_point_formats (0x000b): uncompressed
+    ext.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+
+    // 5. application_layer_protocol_negotiation (0x0010): h2, http/1.1
+    ext.extend_from_slice(&[
+        0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/',
+        b'1', b'.', b'1',
+    ]);
+
+    // 6. signature_algorithms (0x000d)
+    ext.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x12, 0x00, 0x10, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08,
+        0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01,
+    ]);
+
+    // 7. supported_versions (0x002b): TLS 1.3, TLS 1.2
+    ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+
+    // 8. psk_key_exchange_modes (0x002d): psk_dhe_ke
+    ext.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
+
+    // 9. key_share (0x0033): X25519 (32 bytes)
+    ext.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    ext.extend_from_slice(&[0x42; 32]);
+
+    // Fixed TLS record + handshake prefix size before extensions:
+    // 5 (record) + 4 (hs hdr) + 2 (ver) + 32 (random) + 1 + 32 (session_id)
+    // + 2 + 16 (8 ciphers) + 2 (comp) + 2 (ext_total) = 98 bytes
+    let base_total = 98 + ext.len();
+    if target_len > base_total + 4 {
+        let pad_bytes = (target_len - base_total - 4).min(1200);
+        let pad_len_u16 = u16::try_from(pad_bytes).unwrap_or(0);
+        ext.extend_from_slice(&0x0015u16.to_be_bytes()); // RFC 7685 padding
+        ext.extend_from_slice(&pad_len_u16.to_be_bytes());
+        ext.resize(ext.len() + usize::from(pad_len_u16), 0x00);
+    }
+
+    let mut hs_body = Vec::with_capacity(90 + ext.len());
+    hs_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+    hs_body.extend_from_slice(&[0xA5; 32]); // random
+    hs_body.push(32); // 32-byte legacy session ID (TLS 1.3 middlebox compatibility)
+    hs_body.extend_from_slice(&[0x5C; 32]);
+    // 8 standard Chrome TLS 1.3 + TLS 1.2 cipher suites
+    hs_body.extend_from_slice(&[
+        0x00, 0x10, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0,
+        0x30, 0xcc, 0xa9,
+    ]);
     hs_body.extend_from_slice(&[0x01, 0x00]); // compression methods: null
     let ext_total = u16::try_from(ext.len()).unwrap_or(0);
     hs_body.extend_from_slice(&ext_total.to_be_bytes());
@@ -449,6 +543,14 @@ mod tests {
             panic!("missing midsld_offset");
         };
         assert_eq!(&hello[off..mid], b"www.you");
+
+        let padded = build_padded_tls_client_hello("vkplay.ru", 517);
+        assert!(padded.len() >= 517);
+        let Some(pinfo) = parse_tls_client_hello(&padded) else {
+            panic!("padded TLS 1.3 ClientHello must parse cleanly");
+        };
+        assert_eq!(pinfo.sni.as_deref(), Some("vkplay.ru"));
+        assert_eq!(pinfo.record_total_len, padded.len());
     }
 
     #[test]

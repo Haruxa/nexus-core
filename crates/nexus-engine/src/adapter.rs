@@ -60,12 +60,13 @@ pub trait PacketTransport: Send + Sync + std::fmt::Debug {
     fn open(&self, filter: &str) -> Result<Box<dyn CaptureSession>, NexusError>;
 }
 
-/// Default WinDivert capture filter targeting HTTP/HTTPS, Discord Media TCP ports
-/// (`2053, 2083, 2087, 2096, 8443`), QUIC (`UDP 443`), Discord Voice / WebRTC (`3478`,
-/// `19294..=19344`), and the full ephemeral game/voice UDP range (`49152..=65535`, covering
-/// both Roblox RakNet and Discord Voice). Prepends `!impostor` (matching `zapret2`) to prevent
-/// re-capture loops; SRTP audio and unmatched game traffic fast-reject in <5ns.
-pub const DEFAULT_CAPTURE_FILTER: &str = "!impostor and outbound and !loopback and (((tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength > 0) or udp.DstPort == 443 or udp.DstPort == 3478 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or udp.DstPort >= 49152)";
+/// Default WinDivert capture filter:
+/// - Outbound HTTP/HTTPS + Discord Media TCP ports (`80, 443, 2053, 2083, 2087, 2096, 8443`)
+/// - Outbound QUIC (`UDP 443`) + full high UDP (`>= 1024`, payload `>= 20B`) so 100% of Discord
+///   Voice / WebRTC STUN / DTLS servers on ANY port are intercepted, while SRTP & unmatched game
+///   streams fast-path in <5ns.
+/// - Inbound TCP SYN-ACK (read-only, forwarded unchanged) to calibrate `AutoTTL` hop distance.
+pub const DEFAULT_CAPTURE_FILTER: &str = "!impostor and !loopback and ((outbound and (((tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength > 0) or udp.DstPort == 443 or (udp.DstPort >= 1024 and udp.PayloadLength >= 20))) or (inbound and tcp.Syn and tcp.Ack))";
 
 /// Maximum number of explicit custom `DST-PORT` clauses appended to a dynamic WinDivert filter.
 const MAX_DYNAMIC_FILTER_PORTS: usize = 32;
@@ -73,13 +74,10 @@ const MAX_DYNAMIC_FILTER_PORTS: usize = 32;
 const BASE_TCP_PORTS: [u16; 7] = [80, 443, 2053, 2083, 2087, 2096, 8443];
 
 /// Dynamically constructs the WinDivert capture filter from the active rule set:
-/// - Always captures standard web/TLS, QUIC (`UDP 443`), Discord Voice (`3478`, `19294..=19344`),
-///   and the full Roblox/Voice high-UDP range (`49152..=65535`).
-/// - When any `PROCESS-NAME` (`app`) rule has action `Zapret2` or `Block`, widens UDP capture to
-///   `udp.DstPort >= 1024` so custom games on non-ephemeral ports (e.g. `27015`, `7777`) are
-///   intercepted cleanly while unmatched apps pass straight through in `<5ns`.
+/// - Always captures standard web/TLS, QUIC (`UDP 443`), full Discord Voice / WebRTC / game UDP
+///   (`>= 1024`, `PayloadLength >= 20`), and read-only inbound TCP SYN-ACK for `AutoTTL`.
 /// - When explicit `DST-PORT` rules exist with action `Zapret2` or `Block`, includes their TCP
-///   and UDP ports directly in the capture expression (deduplicated, bounded).
+///   and low UDP (`< 1024`) ports directly in the capture expression (deduplicated, bounded).
 #[must_use]
 pub fn build_capture_filter(rules: &RulesConfig) -> String {
     let has_active_app_rule = rules.entries.iter().any(|r| {
@@ -124,23 +122,18 @@ pub fn build_capture_filter(rules: &RulesConfig) -> String {
     if has_active_app_rule {
         clauses.push("udp.DstPort >= 1024".to_string());
     } else {
-        clauses.push("udp.DstPort == 3478".to_string());
-        clauses.push("(udp.DstPort >= 19294 and udp.DstPort <= 19344)".to_string());
-        clauses.push("udp.DstPort >= 49152".to_string());
+        clauses.push("(udp.DstPort >= 1024 and udp.PayloadLength >= 20)".to_string());
     }
 
     for port in extra_ports {
-        let already_udp = port == 443
-            || (has_active_app_rule && port >= 1024)
-            || (!has_active_app_rule
-                && (port == 3478 || (19294..=19344).contains(&port) || port >= 49152));
+        let already_udp = port == 443 || port >= 1024;
         if !already_udp {
             clauses.push(format!("udp.DstPort == {port}"));
         }
     }
 
     format!(
-        "!impostor and outbound and !loopback and ({})",
+        "!impostor and !loopback and ((outbound and ({})) or (inbound and tcp.Syn and tcp.Ack))",
         clauses.join(" or ")
     )
 }
@@ -236,24 +229,40 @@ impl NexusEngineAdapter {
             .spawn(move || {
                 while !stop_worker.load(Ordering::Acquire) {
                     match session.recv() {
-                        Ok(Some(captured)) => match pipeline.process_outbound(&captured.bytes) {
-                            PacketVerdict::ForwardOriginal => {
+                        Ok(Some(captured)) => {
+                            // WinDivert 2.2 WINDIVERT_ADDRESS is 80 bytes; byte 10 bit 1 (`0x02`) is `Outbound`.
+                            // Inbound SYN-ACK packets calibrate AutoTTL read-only and are always forwarded unchanged.
+                            let is_inbound = captured.addr.raw.len() >= 80
+                                && (captured.addr.raw[10] & 0x02) == 0;
+                            if is_inbound {
+                                pipeline.observe_inbound_syn_ack(&captured.bytes);
                                 if session
                                     .send(&captured.bytes, &captured.addr, false)
                                     .is_err()
                                 {
                                     pipeline.record_send_error();
                                 }
+                                continue;
                             }
-                            PacketVerdict::Drop => {}
-                            PacketVerdict::Inject(packets) => {
-                                for pkt in packets {
-                                    if session.send(&pkt, &captured.addr, true).is_err() {
+                            match pipeline.process_outbound(&captured.bytes) {
+                                PacketVerdict::ForwardOriginal => {
+                                    if session
+                                        .send(&captured.bytes, &captured.addr, false)
+                                        .is_err()
+                                    {
                                         pipeline.record_send_error();
                                     }
                                 }
+                                PacketVerdict::Drop => {}
+                                PacketVerdict::Inject(packets) => {
+                                    for pkt in packets {
+                                        if session.send(&pkt, &captured.addr, true).is_err() {
+                                            pipeline.record_send_error();
+                                        }
+                                    }
+                                }
                             }
-                        },
+                        }
                         Ok(None) => {
                             if stop_worker.load(Ordering::Acquire) {
                                 break;
@@ -536,10 +545,31 @@ mod tests {
             64,
             &hello,
         );
-        let incoming = Arc::new(Mutex::new(VecDeque::from([CapturedPacket {
-            bytes: pkt,
-            addr: PacketAddress { raw: vec![0; 16] },
-        }])));
+        let syn_ack = build_ipv4_tcp_packet(
+            Ipv4Addr::new(142, 250, 74, 46),
+            Ipv4Addr::new(192, 168, 1, 10),
+            443,
+            54321,
+            9000,
+            1000,
+            tcp_flags::SYN | tcp_flags::ACK,
+            55, // 64 - 55 = 9 hops -> AutoTTL = 7
+            &[],
+        );
+        let inbound_addr = PacketAddress { raw: vec![0u8; 80] }; // bit 1 = 0 (Inbound)
+        let mut outbound_raw = vec![0u8; 80];
+        outbound_raw[10] = 0x02; // bit 1 = 1 (Outbound)
+        let outbound_addr = PacketAddress { raw: outbound_raw };
+        let incoming = Arc::new(Mutex::new(VecDeque::from([
+            CapturedPacket {
+                bytes: syn_ack,
+                addr: inbound_addr,
+            },
+            CapturedPacket {
+                bytes: pkt,
+                addr: outbound_addr,
+            },
+        ])));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let opened_filters = Arc::new(Mutex::new(Vec::new()));
         let transport = Arc::new(MockTransport {
@@ -607,10 +637,10 @@ mod tests {
         use nexus_config::RuleEntry;
 
         let default_filter = build_capture_filter(&RulesConfig::default());
-        assert!(default_filter.contains("udp.DstPort >= 49152"));
-        assert!(!default_filter.contains("udp.DstPort >= 1024"));
+        assert!(default_filter.contains("udp.DstPort >= 1024 and udp.PayloadLength >= 20"));
+        assert!(default_filter.contains("inbound and tcp.Syn and tcp.Ack"));
 
-        // Direct PROCESS-NAME rule must NOT widen UDP capture unnecessarily.
+        // Direct PROCESS-NAME rule must NOT change the default capture filter.
         let direct_only = RulesConfig {
             default: RuleAction::Direct,
             entries: vec![RuleEntry {
@@ -622,7 +652,7 @@ mod tests {
         };
         assert_eq!(build_capture_filter(&direct_only), DEFAULT_CAPTURE_FILTER);
 
-        // Active PROCESS-NAME bypass rule widens UDP to >= 1024, and explicit DST-PORT adds port.
+        // Active PROCESS-NAME bypass rule widens UDP to >= 1024 (all sizes), and explicit DST-PORT adds port.
         let game_rules = RulesConfig {
             default: RuleAction::Direct,
             entries: vec![
@@ -699,8 +729,8 @@ mod tests {
             .lock()
             .map_or_else(|_| Vec::new(), |f| f.clone());
         assert_eq!(filters.len(), 2);
-        assert!(filters[0].contains("udp.DstPort >= 49152"));
-        assert!(filters[1].contains("udp.DstPort >= 1024"));
+        assert!(filters[0].contains("udp.DstPort >= 1024 and udp.PayloadLength >= 20"));
+        assert!(filters[1].contains("or udp.DstPort >= 1024)"));
 
         adapter
             .stop()

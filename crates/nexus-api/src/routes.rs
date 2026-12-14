@@ -2846,8 +2846,9 @@ mod tests {
         };
         assert_eq!(
             eng_upd_json["strategy"]["tls_method"],
-            json!("fake_seq_multisplit")
+            json!("fake_tls_disorder")
         );
+        assert_eq!(eng_upd_json["strategy"]["fooling"], json!("bad_checksum"));
         assert_eq!(eng_upd_json["strategy"]["preset_id"], json!("vkplay_mask"));
 
         // Hot-reload custom masquerade SNI and verify preservation across preset switches + validation

@@ -25,11 +25,12 @@ pub use conntrack::{
 };
 pub use desync::{
     DesyncOutput, DesyncStrategy, FoolingMode, NativeQuicMethod, NativeTlsMethod,
-    NativeVoiceMethod, apply_desync,
+    NativeVoiceMethod, apply_desync, apply_desync_with_ttl,
 };
 pub use inspect::{
     HttpHostInfo, L7Inspect, QuicInitialInfo, TlsHelloInfo, build_dtls_client_hello_payload,
-    build_quic_initial_payload, build_tls_client_hello, inspect_tcp_payload, inspect_udp_payload,
+    build_padded_tls_client_hello, build_quic_initial_payload, build_tls_client_hello,
+    inspect_tcp_payload, inspect_udp_payload,
 };
 pub use packet::{
     IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TransportProto, build_ipv4_tcp_packet,
